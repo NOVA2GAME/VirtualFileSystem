@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<VFSDisk Name="TestVFS">
+  <Elements>
+    <Item Depth="0" Type="Disk" Name="TestVFS" />
+    <Item Depth="1" Type="ReferenceFolder" Guid="8f5c2aa21ea20dd4d9bf672d635eef73" MergeBundle="true" />
+    <Item Depth="2" Type="Asset" Guid="8bc6265202e2d714c94587a02cf5885a" RawMode="AssetAndRaw" />
+    <Item Depth="2" Type="Asset" Guid="db203e28de6933b4da56382c9d7d1a51" RawMode="RawOnly" />
+    <Item Depth="1" Type="VirtualFolder" Name="CoinsA" />
+    <Item Depth="2" Type="Asset" Guid="8bce9d83549583e4a8faa0990c22a325" />
+    <Item Depth="2" Type="Asset" Guid="1bef7e897664045439d3679e1e919a70" />
+    <Item Depth="1" Type="VirtualFolder" Name="CoinsB" />
+    <Item Depth="2" Type="Asset" Guid="8bce9d83549583e4a8faa0990c22a325" />
+    <Item Depth="1" Type="Asset" Guid="0eeccd05bac5b7e45aad32b0674f1e7a" />
+    <Item Depth="1" Type="Asset" Guid="fd0d855b57382ea42891fcd433ad237a" />
+    <Item Depth="1" Type="Asset" Guid="b54500ade77dd7e4a9569d50e0610a6f" />
+    <Item Depth="1" Type="Asset" Guid="d6c0b0382593e6a4ba5d23c64c125f1a" />
+    <Item Depth="1" Type="RawFile" Guid="1ffcd970020f2864d939bfea44e17887" />
+    <Item Depth="1" Type="RawFile" Guid="2343aee7bc39d894ebcb3d11394efa3f" />
+    <Item Depth="1" Type="Asset" Guid="1bef7e897664045439d3679e1e919a70" />
+    <Item Depth="1" Type="Scene" Guid="ad90a3a318b839148bdb5f0c44d32de0" />
+    <Item Depth="1" Type="Scene" Guid="4d54e44a8c51ef4429fc847b26a2667e" />
+    <Item Depth="1" Type="Asset" Guid="beecc1c05a92921439b98660cbf9d192" />
+    <Item Depth="1" Type="Asset" Guid="2ceba0dfd66bc6b4a803ddd3be704b4d" />
+    <Item Depth="1" Type="Asset" Guid="8f179a65182658c4f8fb90dfd0774838" />
+  </Elements>
+</VFSDisk>

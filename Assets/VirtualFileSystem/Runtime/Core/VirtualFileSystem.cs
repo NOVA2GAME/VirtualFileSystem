@@ -1,0 +1,869 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Cysharp.Threading.Tasks;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Nova.VFS
+{
+    /// <summary>
+    /// 虚拟文件系统唯一对外静态入口（仿 Unity 原生风格 + VFSAssetReference 弱引用）。
+    /// </summary>
+    public static class VirtualFileSystem
+    {
+        private static IVFSBackend activeBackend;
+        private static bool isInitializing;
+        private static CancellationTokenSource initCts;
+        private static bool logLoadErrors;
+
+        /// <summary>
+        /// Editor 层可选注入后端工厂（返回 null 时自动使用真实 RuntimeBundleBackend）。
+        /// </summary>
+        internal static Func<IVFSBackend> EditorBackendFactory { get; set; }
+
+        /// <summary>
+        /// Editor 层模拟后端工厂（仅供 PlayMode 双后端一致性测试强制切入 EditorAssetDatabaseBackend）。
+        /// </summary>
+        internal static Func<IVFSBackend> EditorSimulationBackendFactory { get; set; }
+
+        /// <summary>
+        /// 自动化测试可注入自定义文件存储。
+        /// </summary>
+        internal static Func<IFileStorage> CustomStorageFactory { get; set; }
+
+        public static bool IsInitialized => activeBackend != null;
+        public static VFSPlayMode CurrentPlayMode => activeBackend != null ? activeBackend.PlayMode : VFSPlayMode.Standalone;
+        public static bool IsFallbackOffline => activeBackend != null && activeBackend.IsFallbackOffline;
+        public static string CurrentManifestVersion => activeBackend?.Manifest?.Version ?? string.Empty;
+        public static bool LogLoadErrors
+        {
+            get => logLoadErrors;
+            set => logLoadErrors = value;
+        }
+
+        private static IVFSBackend Backend =>
+            activeBackend ?? throw new InvalidOperationException("请先调用 VirtualFileSystem.InitAsync 完成初始化。");
+
+        // =====================================================================
+        // 初始化与常驻着色器包
+        // =====================================================================
+
+        public static UniTask InitAsync(
+            VFSPlayMode playMode,
+            IRemoteFileSource remoteFileSource = null,
+            CancellationToken ct = default)
+        {
+            return InitAsync(new VFSInitOptions
+            {
+                PlayMode = playMode,
+                RemoteFileSource = remoteFileSource
+            }, ct);
+        }
+
+        public static async UniTask InitAsync(
+            VFSInitOptions options,
+            CancellationToken ct = default)
+        {
+            if (options == null)
+                throw new ArgumentNullException(nameof(options));
+            if (activeBackend != null || isInitializing)
+                throw new InvalidOperationException("VirtualFileSystem 已初始化或正在初始化，如需重新初始化请先调用 Shutdown()。");
+            if (!Enum.IsDefined(typeof(VFSPlayMode), options.PlayMode))
+                throw new ArgumentOutOfRangeException(nameof(options.PlayMode));
+            if (options.PlayMode != VFSPlayMode.Standalone && options.RemoteFileSource == null)
+                throw new ArgumentNullException(nameof(options.RemoteFileSource), "Online 和 WeakOnline 模式必须注入 IRemoteFileSource。");
+
+            isInitializing = true;
+            logLoadErrors = options.LogLoadErrors;
+            initCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            IVFSBackend pending = null;
+
+            try
+            {
+#if UNITY_EDITOR
+                pending = EditorBackendFactory != null ? EditorBackendFactory() : null;
+#endif
+                if (pending == null)
+                {
+                    IFileStorage storage = CustomStorageFactory != null ? CustomStorageFactory() : new WindowsFileStorage();
+                    pending = new RuntimeBundleBackend(storage);
+                }
+
+                await pending.InitializeAsync(options, initCts.Token);
+                activeBackend = pending;
+                VFSRuntimeMonitor.Configure(options.EnableRuntimeMonitor, options.MonitorToggleKey);
+            }
+            catch
+            {
+                pending?.Shutdown();
+                throw;
+            }
+            finally
+            {
+                initCts?.Dispose();
+                initCts = null;
+                isInitializing = false;
+            }
+        }
+
+        /// <summary>
+        /// 手动预加载并可选预热常驻着色器包（适用于 InitOptions.AutoLoadResidentShaders = false 的高级启动流）。
+        /// </summary>
+        public static UniTask PreloadResidentShadersAsync(bool warmUpVariants = true, CancellationToken ct = default) =>
+            Backend.PreloadResidentShadersAsync(warmUpVariants, ct);
+
+        // =====================================================================
+        // 存在性、本地就绪查询与虚拟目录枚举
+        // =====================================================================
+
+        public static bool Contains(string vfsPath) =>
+            activeBackend != null && activeBackend.TryResolveAllAssetsByPath(vfsPath, null);
+
+        public static bool Contains(VFSAssetReference reference)
+        {
+            if (activeBackend == null || reference == null || !reference.IsValid)
+                return false;
+            if (reference is VFSRawReference)
+                return activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: true, out _);
+            if (reference is VFSSceneReference)
+                return activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out VFSAssetInfo sceneInfo) &&
+                       sceneInfo.Kind == VFSAssetKind.Scene;
+            return activeBackend.TryResolveAnyAssetByGuid(reference.Guid, out _);
+        }
+
+        public static bool Contains<T>(VFSAssetReference<T> reference) where T : UnityEngine.Object =>
+            activeBackend != null && reference != null && reference.IsValid &&
+            activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out _);
+
+        public static bool IsLocallyReady(string vfsPath)
+        {
+            if (activeBackend == null)
+                return false;
+            var matched = new List<VFSAssetInfo>(2);
+            if (!activeBackend.TryResolveAllAssetsByPath(vfsPath, matched))
+                return false;
+            for (int i = 0; i < matched.Count; i++)
+            {
+                if (!activeBackend.IsLocallyReady(matched[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool IsLocallyReady(VFSAssetReference reference)
+        {
+            if (activeBackend == null || reference == null || !reference.IsValid)
+                return false;
+            if (reference is VFSRawReference)
+                return activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: true, out VFSAssetInfo rawInfo) &&
+                       activeBackend.IsLocallyReady(rawInfo);
+            if (reference is VFSSceneReference)
+                return activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out VFSAssetInfo sceneInfo) &&
+                       sceneInfo.Kind == VFSAssetKind.Scene &&
+                       activeBackend.IsLocallyReady(sceneInfo);
+            return activeBackend.TryResolveAnyAssetByGuid(reference.Guid, out VFSAssetInfo info) &&
+                   activeBackend.IsLocallyReady(info);
+        }
+
+        public static bool IsLocallyReady<T>(VFSAssetReference<T> reference) where T : UnityEngine.Object =>
+            activeBackend != null &&
+            reference != null &&
+            reference.IsValid &&
+            activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out VFSAssetInfo info) &&
+            activeBackend.IsLocallyReady(info);
+
+        public static IReadOnlyList<string> GetAssetPaths(string vfsFolderPrefix, bool recursive = true)
+        {
+            if (activeBackend?.Manifest == null)
+                return Array.Empty<string>();
+            return activeBackend.Manifest.GetAssetPathsByPrefix(vfsFolderPrefix, recursive);
+        }
+
+        // =====================================================================
+        // 普通资源与子资产加载（路径 + VFSAssetReference 重载，均实现 IDisposable）
+        // =====================================================================
+
+        public static AssetHandle LoadAsset(string vfsPath)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetSync(error);
+            return Backend.LoadAssetSync(info, typeof(UnityEngine.Object));
+        }
+
+        public static AssetHandle<T> LoadAsset<T>(string vfsPath) where T : UnityEngine.Object
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetSync<T>(error);
+            return Backend.LoadAssetSync<T>(info);
+        }
+
+        public static AssetHandle<T> LoadAsset<T>(VFSAssetReference<T> reference) where T : UnityEngine.Object
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedAssetSync<T>(error);
+            return Backend.LoadAssetSync<T>(info, reference.SubAssetName);
+        }
+
+        public static AssetHandle LoadAsset(VFSAssetReference reference)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedAssetSync(error);
+            return Backend.LoadAssetSync(info, typeof(UnityEngine.Object), reference.SubAssetName);
+        }
+
+        public static AsyncAssetHandle LoadAssetAsync(string vfsPath)
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetAsync(error);
+            return Backend.LoadAssetAsync(info, typeof(UnityEngine.Object));
+        }
+
+        public static AsyncAssetHandle<T> LoadAssetAsync<T>(string vfsPath) where T : UnityEngine.Object
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetAsync<T>(error);
+            return Backend.LoadAssetAsync<T>(info);
+        }
+
+        public static AsyncAssetHandle<T> LoadAssetAsync<T>(VFSAssetReference<T> reference) where T : UnityEngine.Object
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedAssetAsync<T>(error);
+            return Backend.LoadAssetAsync<T>(info, reference.SubAssetName);
+        }
+
+        public static AsyncAssetHandle LoadAssetAsync(VFSAssetReference reference)
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedAssetAsync(error);
+            return Backend.LoadAssetAsync(info, typeof(UnityEngine.Object), reference.SubAssetName);
+        }
+
+        public static AssetHandle<T> LoadSubAsset<T>(string vfsPath, string subAssetName) where T : UnityEngine.Object
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (string.IsNullOrWhiteSpace(subAssetName))
+                return FailedAssetSync<T>("子资产名称不能为空。");
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetSync<T>(error);
+            return Backend.LoadAssetSync<T>(info, subAssetName.Trim());
+        }
+
+        public static AsyncAssetHandle<T> LoadSubAssetAsync<T>(string vfsPath, string subAssetName) where T : UnityEngine.Object
+        {
+            if (string.IsNullOrWhiteSpace(subAssetName))
+                return FailedAssetAsync<T>("子资产名称不能为空。");
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetAsync<T>(error);
+            return Backend.LoadAssetAsync<T>(info, subAssetName.Trim());
+        }
+
+        public static SubAssetsHandle<T> LoadAllSubAssets<T>(string vfsPath) where T : UnityEngine.Object
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedSubAssetsSync<T>(error);
+            return Backend.LoadAllSubAssetsSync<T>(info);
+        }
+
+        public static AsyncSubAssetsHandle<T> LoadAllSubAssetsAsync<T>(string vfsPath) where T : UnityEngine.Object
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedSubAssetsAsync<T>(error);
+            return Backend.LoadAllSubAssetsAsync<T>(info);
+        }
+
+        // =====================================================================
+        // 预制体托管实例化（同步 + 异步；Destroy 或 ReleaseInstance 自动归还计数）
+        // =====================================================================
+
+        public static GameObject Instantiate(string vfsPath, Transform parent = null, bool worldPositionStays = false)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateSyncCore(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static GameObject Instantiate(string vfsPath, Vector3 position, Quaternion rotation, Transform parent = null)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateSyncCore(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
+        public static GameObject Instantiate(VFSAssetReference<GameObject> reference, Transform parent = null, bool worldPositionStays = false)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateSyncCore(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static GameObject Instantiate(VFSAssetReference<GameObject> reference, Vector3 position, Quaternion rotation, Transform parent = null)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateSyncCore(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
+        public static AsyncInstantiateHandle InstantiateAsync(string vfsPath, Transform parent = null, bool worldPositionStays = false)
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync(error);
+            return InstantiateAsyncCore(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static AsyncInstantiateHandle InstantiateAsync(string vfsPath, Vector3 position, Quaternion rotation, Transform parent = null)
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync(error);
+            return InstantiateAsyncCore(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
+        public static AsyncInstantiateHandle InstantiateAsync(VFSAssetReference<GameObject> reference, Transform parent = null, bool worldPositionStays = false)
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync(error);
+            return InstantiateAsyncCore(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static AsyncInstantiateHandle InstantiateAsync(VFSAssetReference<GameObject> reference, Vector3 position, Quaternion rotation, Transform parent = null)
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync(error);
+            return InstantiateAsyncCore(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
+        /// <summary>
+        /// 释放并销毁由 VirtualFileSystem.Instantiate / InstantiateAsync 产出的实例（亦可直接调用 UnityEngine.Object.Destroy）。
+        /// </summary>
+        public static void ReleaseInstance(GameObject instance)
+        {
+            if (instance == null)
+                return;
+
+            if (instance.TryGetComponent(out VFSInstanceReleaser releaser))
+                releaser.ReleaseImmediately();
+
+            if (Application.isPlaying)
+                UnityEngine.Object.Destroy(instance);
+            else
+                UnityEngine.Object.DestroyImmediate(instance);
+        }
+
+        // =====================================================================
+        // Raw 原始文件统一加载（路径 + VFSRawReference 重载）
+        // =====================================================================
+
+        public static RawAssetHandle LoadRawFile(string vfsPath)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, rawFile: true, out VFSAssetInfo info, out string error))
+                return FailedRawSync(error);
+            return Backend.LoadRawFileSync(info);
+        }
+
+        public static RawAssetHandle LoadRawFile(VFSRawReference reference)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedRawSync(error);
+            return Backend.LoadRawFileSync(info);
+        }
+
+        public static AsyncRawAssetHandle LoadRawFileAsync(string vfsPath)
+        {
+            if (!TryResolveByPath(vfsPath, rawFile: true, out VFSAssetInfo info, out string error))
+                return FailedRawAsync(error);
+            return Backend.LoadRawFileAsync(info);
+        }
+
+        public static AsyncRawAssetHandle LoadRawFileAsync(VFSRawReference reference)
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedRawAsync(error);
+            return Backend.LoadRawFileAsync(info);
+        }
+
+        // =====================================================================
+        // 场景加载（原生 allowSceneActivation 语义，释放全由 SceneManager.sceneUnloaded 自动接管）
+        // =====================================================================
+
+        public static SceneHandle LoadScene(string vfsPath, LoadSceneMode mode = LoadSceneMode.Single) =>
+            LoadScene(vfsPath, new LoadSceneParameters(mode));
+
+        public static SceneHandle LoadScene(string vfsPath, LoadSceneParameters parameters)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedSceneSync(error);
+            return Backend.LoadSceneSync(info, parameters);
+        }
+
+        public static SceneHandle LoadScene(VFSSceneReference reference, LoadSceneMode mode = LoadSceneMode.Single)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedSceneSync(error);
+            return Backend.LoadSceneSync(info, new LoadSceneParameters(mode));
+        }
+
+        public static AsyncSceneHandle LoadSceneAsync(
+            string vfsPath,
+            LoadSceneMode mode = LoadSceneMode.Single,
+            bool allowSceneActivation = true,
+            LocalPhysicsMode physicsMode = LocalPhysicsMode.None)
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedSceneAsync(error);
+            return Backend.LoadSceneAsync(info, new LoadSceneParameters(mode, physicsMode), allowSceneActivation);
+        }
+
+        public static AsyncSceneHandle LoadSceneAsync(
+            VFSSceneReference reference,
+            LoadSceneMode mode = LoadSceneMode.Single,
+            bool allowSceneActivation = true,
+            LocalPhysicsMode physicsMode = LocalPhysicsMode.None)
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedSceneAsync(error);
+            return Backend.LoadSceneAsync(info, new LoadSceneParameters(mode, physicsMode), allowSceneActivation);
+        }
+
+        // =====================================================================
+        // 预下载、内存回收、缓存运维与监控快照
+        // =====================================================================
+
+        public static VFSDownloadHandle CreateDownload(string vfsPath)
+        {
+            var matched = new List<VFSAssetInfo>(2);
+            if (!TryResolveAllByPath(vfsPath, matched, out string error))
+                throw new KeyNotFoundException(error);
+            return Backend.CreateDownload(matched);
+        }
+
+        public static VFSDownloadHandle CreateDownload(IEnumerable<string> vfsPaths)
+        {
+            var infos = new List<VFSAssetInfo>();
+            if (vfsPaths != null)
+            {
+                foreach (string path in vfsPaths)
+                {
+                    if (!TryResolveAllByPath(path, infos, out string error))
+                        throw new KeyNotFoundException(error);
+                }
+            }
+            return Backend.CreateDownload(infos);
+        }
+
+        public static VFSDownloadHandle CreateDownloadByPrefix(string vfsFolderPrefix, bool recursive = true)
+        {
+            VFSManifest manifest = Backend.Manifest;
+            List<VFSAssetInfo> matched = manifest != null
+                ? manifest.GetAssetsByPrefix(vfsFolderPrefix, recursive)
+                : new List<VFSAssetInfo>();
+            return Backend.CreateDownload(matched);
+        }
+
+        public static VFSDownloadHandle CreateDownloadAll() => Backend.CreateDownloadAll();
+
+        public static UniTask UnloadUnusedAsync(bool unloadUnityUnusedAssets = false) =>
+            Backend.UnloadUnusedAsync(unloadUnityUnusedAssets);
+
+        public static void SetIdleUnloadDelay(float delaySeconds)
+        {
+            if (activeBackend is RuntimeBundleBackend runtime)
+                runtime.IdleUnloadDelaySeconds = Math.Max(0f, delaySeconds);
+        }
+
+        public static void TickIdleUnload()
+        {
+            activeBackend?.TickIdleUnload(Time.realtimeSinceStartup);
+        }
+
+        public static ulong GetPersistentCacheSizeBytes() =>
+            activeBackend != null ? activeBackend.GetPersistentCacheSizeBytes() : 0UL;
+
+        public static UniTask ClearUnusedCacheAsync() =>
+            Backend.ClearUnusedCacheAsync();
+
+        public static UniTask ClearAllCacheAsync() =>
+            Backend.ClearAllCacheAsync();
+
+        public static VFSRuntimeSnapshot CaptureDiagnosticsSnapshot()
+        {
+            if (activeBackend == null)
+            {
+                return new VFSRuntimeSnapshot(
+                    false,
+                    "Uninitialized",
+                    VFSPlayMode.Standalone,
+                    string.Empty,
+                    Array.Empty<VFSPackageSnapshot>(),
+                    Array.Empty<VFSAssetSnapshot>(),
+                    Array.Empty<VFSSceneSnapshot>());
+            }
+
+            return activeBackend.CaptureSnapshot();
+        }
+
+        public static void Shutdown()
+        {
+            if (initCts != null && !initCts.IsCancellationRequested)
+                initCts.Cancel();
+
+            IVFSBackend current = activeBackend;
+            activeBackend = null;
+            logLoadErrors = false;
+            VFSRuntimeMonitor.Shutdown();
+            current?.Shutdown();
+        }
+
+        // =====================================================================
+        // 内部解析、实例化与日志辅助
+        // =====================================================================
+
+        internal static void LogLoadErrorIfEnabled(string error)
+        {
+            if (logLoadErrors && !string.IsNullOrEmpty(error))
+                Debug.LogError($"[VFS] {error}");
+        }
+
+        private static void ThrowIfSyncLoadUnsupported()
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            throw new NotSupportedException("WebGL 平台不支持同步资源加载 API，请改用对应的 Async 异步接口。");
+#endif
+        }
+
+        internal static bool TryAcquireCloneLease(string guid, out HandleState state, out int generation)
+        {
+            if (activeBackend == null)
+            {
+                state = null;
+                generation = 0;
+                return false;
+            }
+            return activeBackend.TryAcquireCloneLease(guid, out state, out generation);
+        }
+
+        private static GameObject InstantiateSyncCore(
+            VFSAssetInfo info,
+            Transform parent,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation)
+        {
+            AssetHandle<GameObject> handle = Backend.LoadAssetSync<GameObject>(info);
+            if (!handle.IsSucceed || handle.Asset == null)
+            {
+                handle.Release();
+                return null;
+            }
+
+            GameObject instance = SpawnPrefabInstance(handle.Asset, parent, worldPositionStays, hasPose, position, rotation);
+            if (instance == null)
+            {
+                handle.Release();
+                return null;
+            }
+
+            AttachInstanceReleaser(instance, info.Guid, handle.state, handle.generation);
+            return instance;
+        }
+
+        private static AsyncInstantiateHandle InstantiateAsyncCore(
+            VFSAssetInfo info,
+            Transform parent,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation)
+        {
+            bool parentWasProvided = parent != null;
+            AsyncAssetHandle<GameObject> loadHandle = Backend.LoadAssetAsync<GameObject>(info);
+            bool canceled = false;
+
+            HandleState instState = HandleState.Rent(
+                releaseCallback: null,
+                cancelCallback: () =>
+                {
+                    canceled = true;
+                    loadHandle.Cancel();
+                    loadHandle.Release();
+                },
+                progressCallback: () => loadHandle.Progress,
+                returnToPool: false);
+
+            int instGen = instState.Generation;
+            CompleteInstantiateAsync(
+                info,
+                loadHandle,
+                instState,
+                instGen,
+                () => canceled,
+                parent,
+                parentWasProvided,
+                worldPositionStays,
+                hasPose,
+                position,
+                rotation).Forget();
+
+            return new AsyncInstantiateHandle(instState, instGen);
+        }
+
+        private static async UniTaskVoid CompleteInstantiateAsync(
+            VFSAssetInfo info,
+            AsyncAssetHandle<GameObject> loadHandle,
+            HandleState instState,
+            int instGen,
+            Func<bool> isCanceled,
+            Transform parent,
+            bool parentWasProvided,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation)
+        {
+            try
+            {
+                await loadHandle;
+
+                if (isCanceled() || !instState.IsValid(instGen))
+                {
+                    loadHandle.Release();
+                    return;
+                }
+
+                if (!loadHandle.IsSucceed || loadHandle.Asset == null)
+                {
+                    string err = loadHandle.Error ?? $"预制体加载失败: {info.VfsPath}";
+                    loadHandle.Release();
+                    instState.MarkFailed(err);
+                    return;
+                }
+
+                if (parentWasProvided && parent == null)
+                {
+                    loadHandle.Release();
+                    instState.MarkCanceled("异步实例化目标父节点已销毁。");
+                    return;
+                }
+
+                GameObject instance = SpawnPrefabInstance(loadHandle.Asset, parent, worldPositionStays, hasPose, position, rotation);
+                if (instance == null)
+                {
+                    loadHandle.Release();
+                    instState.MarkFailed($"预制体实例化返回空对象: {info.VfsPath}");
+                    return;
+                }
+
+                // 将 loadHandle 的引用租约完整转移给产出的 GameObject
+                AttachInstanceReleaser(instance, info.Guid, loadHandle.state, loadHandle.generation);
+                instState.MarkInstanceSucceeded(instance);
+            }
+            catch (Exception ex)
+            {
+                loadHandle.Release();
+                if (instState.IsValid(instGen))
+                    instState.MarkFailed(ex.Message);
+            }
+        }
+
+        private static GameObject SpawnPrefabInstance(
+            GameObject prefab,
+            Transform parent,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation)
+        {
+            if (hasPose)
+                return UnityEngine.Object.Instantiate(prefab, position, rotation, parent);
+            if (parent != null)
+                return UnityEngine.Object.Instantiate(prefab, parent, worldPositionStays);
+            return UnityEngine.Object.Instantiate(prefab);
+        }
+
+        private static void AttachInstanceReleaser(GameObject instance, string guid, HandleState state, int generation)
+        {
+            VFSInstanceReleaser releaser = instance.GetComponent<VFSInstanceReleaser>();
+            if (releaser == null)
+                releaser = instance.AddComponent<VFSInstanceReleaser>();
+            releaser.Initialize(guid, state, generation);
+        }
+
+        private static bool TryResolveByPath(string vfsPath, out VFSAssetInfo info, out string error) =>
+            TryResolveByPath(vfsPath, rawFile: false, out info, out error);
+
+        private static bool TryResolveByPath(string vfsPath, bool rawFile, out VFSAssetInfo info, out string error)
+        {
+            if (activeBackend == null)
+            {
+                info = null;
+                error = "VirtualFileSystem 尚未初始化，请先调用 InitAsync。";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(vfsPath))
+            {
+                info = null;
+                error = "VFS 路径不能为空。";
+                return false;
+            }
+            if (!activeBackend.TryResolveAssetByPath(vfsPath, rawFile, out info))
+            {
+                error = rawFile
+                    ? $"未找到 VFS 路径对应的 RawFile 资源: '{vfsPath}'"
+                    : $"未找到 VFS 路径对应的资源: '{vfsPath}'";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        private static bool TryResolveAllByPath(string vfsPath, List<VFSAssetInfo> output, out string error)
+        {
+            if (activeBackend == null)
+            {
+                error = "VirtualFileSystem 尚未初始化，请先调用 InitAsync。";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(vfsPath))
+            {
+                error = "VFS 路径不能为空。";
+                return false;
+            }
+            if (!activeBackend.TryResolveAllAssetsByPath(vfsPath, output))
+            {
+                error = $"未找到 VFS 路径对应的资源: '{vfsPath}'";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        private static bool TryResolveByRef<T>(VFSAssetReference<T> reference, out VFSAssetInfo info, out string error) where T : UnityEngine.Object =>
+            TryResolveByGuid(reference?.Guid, rawFile: false, out info, out error);
+
+        private static bool TryResolveByRef(VFSAssetReference reference, out VFSAssetInfo info, out string error) =>
+            TryResolveByGuid(reference?.Guid, rawFile: reference is VFSRawReference, out info, out error);
+
+        private static bool TryResolveByRef(VFSSceneReference reference, out VFSAssetInfo info, out string error) =>
+            TryResolveByGuid(reference?.Guid, rawFile: false, out info, out error);
+
+        private static bool TryResolveByRef(VFSRawReference reference, out VFSAssetInfo info, out string error) =>
+            TryResolveByGuid(reference?.Guid, rawFile: true, out info, out error);
+
+        private static bool TryResolveByGuid(string guid, bool rawFile, out VFSAssetInfo info, out string error)
+        {
+            if (activeBackend == null)
+            {
+                info = null;
+                error = "VirtualFileSystem 尚未初始化，请先调用 InitAsync。";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(guid))
+            {
+                info = null;
+                error = "VFSAssetReference 为空（未绑定 GUID）。";
+                return false;
+            }
+            if (!activeBackend.TryResolveAssetByGuid(guid, rawFile, out info))
+            {
+                error = rawFile
+                    ? $"未找到 GUID 对应的 VFS RawFile 资源: '{guid}'"
+                    : $"未找到 GUID 对应的 VFS 资源: '{guid}'";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        private static AssetHandle FailedAssetSync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new AssetHandle(state, state.Generation);
+        }
+
+        private static AssetHandle<T> FailedAssetSync<T>(string error) where T : UnityEngine.Object
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new AssetHandle<T>(state, state.Generation);
+        }
+
+        private static AsyncAssetHandle FailedAssetAsync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new AsyncAssetHandle(state, state.Generation);
+        }
+
+        private static AsyncAssetHandle<T> FailedAssetAsync<T>(string error) where T : UnityEngine.Object
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new AsyncAssetHandle<T>(state, state.Generation);
+        }
+
+        private static SubAssetsHandle<T> FailedSubAssetsSync<T>(string error) where T : UnityEngine.Object
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new SubAssetsHandle<T>(state, state.Generation);
+        }
+
+        private static AsyncSubAssetsHandle<T> FailedSubAssetsAsync<T>(string error) where T : UnityEngine.Object
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new AsyncSubAssetsHandle<T>(state, state.Generation);
+        }
+
+        private static RawAssetHandle FailedRawSync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new RawAssetHandle(state, state.Generation);
+        }
+
+        private static AsyncRawAssetHandle FailedRawAsync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error);
+            return new AsyncRawAssetHandle(state, state.Generation);
+        }
+
+        private static AsyncInstantiateHandle FailedInstantiateAsync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
+            return new AsyncInstantiateHandle(state, state.Generation);
+        }
+
+        private static SceneHandle FailedSceneSync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
+            return new SceneHandle(state, state.Generation);
+        }
+
+        private static AsyncSceneHandle FailedSceneAsync(string error)
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
+            return new AsyncSceneHandle(state, state.Generation);
+        }
+    }
+}

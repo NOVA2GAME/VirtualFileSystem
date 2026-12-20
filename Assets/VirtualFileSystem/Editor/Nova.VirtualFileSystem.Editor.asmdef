@@ -1,0 +1,27 @@
+{
+    "name": "Nova.VirtualFileSystem.Editor",
+    "rootNamespace": "Nova.VFS.Editor",
+    "references": [
+        "Nova.VirtualFileSystem",
+        "UniTask",
+        "Unity.ScriptableBuildPipeline",
+        "Unity.ScriptableBuildPipeline.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.scriptablebuildpipeline",
+            "expression": "1.0.0",
+            "define": "VFS_HAS_SBP"
+        }
+    ],
+    "noEngineReferences": false
+}

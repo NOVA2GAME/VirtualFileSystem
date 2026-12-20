@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<VFSDisk Name="Default">
+  <Elements>
+    <Item Depth="0" Type="Disk" Name="Default" />
+  </Elements>
+</VFSDisk>

@@ -1,0 +1,44 @@
+# Unity 生成目录
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+# 保留所有资源 meta 文件
+!/[Aa]ssets/**/*.meta
+
+# VFS 本地构建产物、运行缓存、随包产物与验证 Player 输出（置于 !*.meta 之后避免随包 .meta 被误追踪）
+/[Vv][Ff][Ss][Bb]uild/
+/[Aa]sset[Ff]iles/
+/[Bb]uilds/
+/[Aa]ssets/[Ss]treaming[Aa]ssets/
+/[Aa]ssets/[Ss]treaming[Aa]ssets.meta
+
+# 版本控制 / IDE 缓存与自动生成的工程文件
+/.svn/
+/.vs/
+/.idea/
+/.vscode/
+.vsconfig
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# 操作系统文件
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,23 @@
+{
+  "name": "cn.nova2.vfs",
+  "version": "1.0.0",
+  "displayName": "Nova VirtualFileSystem",
+  "description": "面向 Unity 的轻量级虚拟文件系统与资源热更框架，提供虚拟目录树配置、自动分包与 SBP 构建、全链路同构版本控制、离线/弱联网/强联网三模式运行、自适应断点续传及游戏内 F9 监控面板。",
+  "unity": "2022.3",
+  "keywords": [
+    "vfs",
+    "assetbundle",
+    "sbp",
+    "hotfix",
+    "resource-management",
+    "unitask"
+  ],
+  "author": {
+    "name": "zsj",
+    "email": "76717757@qq.com",
+    "url": "https://www.nova2.cn"
+  },
+  "dependencies": {
+    "com.unity.scriptablebuildpipeline": "1.21.23"
+  }
+}

@@ -1,0 +1,758 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Nova.VFS.Editor
+{
+    /// <summary>
+    /// VFS 核心自动分包器（最终定稿版）：
+    /// 1. RawFile：1 文件 = 1 RawFile（不进 AB）。
+    /// 2. Scene：1 场景 = 1 SceneBundle（严格隔离）。
+    /// 3. CustomShader：统一收拢至常驻公共包 vfs_custom_shaders。
+    /// 4. 显式普通资产：默认 1 资产 = 1 包（GUID 命名，多路径同 GUID 零冗余）；开启“合并打包”的目录合为 1 包。
+    /// 5. 资产级真环（如组件互引 PrefabA &lt;-&gt; PrefabB）：Tarjan SCC 自动合并至同一包。
+    /// 6. 隐式依赖：独占内联；共享依赖（≥2 个包引用）保持严格零冗余：
+    ///    - ≥ 2MB：按 GUID 自动独立成包；
+    ///    - 其余按自身 Unity 物理目录聚合（不跨目录猜测父级，杜绝跨模块大依赖污染）；
+    ///    - &lt; 512KB 且无对外普通依赖的“纯叶子小共享资产”，按自身 GUID 的 FNV-1a 确定性哈希分入 8 个固定桶；
+    /// 7. 包级假环：强制 DAG 环检测，优先拆出引发回边的最大肇事资产，保证 100% 无环。
+    /// </summary>
+    public static class VFSBundleGrouper
+    {
+        public static VFSGroupingResult BuildPlan(
+            IReadOnlyDictionary<string, VFSBuildAssetNode> assetGraph,
+            VFSGroupingOptions options)
+        {
+            if (assetGraph == null)
+                throw new ArgumentNullException(nameof(assetGraph));
+
+            options = options ?? new VFSGroupingOptions();
+            var result = new VFSGroupingResult();
+
+            var packageByName = new Dictionary<string, PlannedPackage>(StringComparer.OrdinalIgnoreCase);
+            var assetToPackage = new Dictionary<string, PlannedPackage>(StringComparer.OrdinalIgnoreCase);
+
+            PlannedPackage GetOrCreatePackage(string name, VFSPackageType type, string tag, bool resident = false)
+            {
+                if (!packageByName.TryGetValue(name, out PlannedPackage pkg))
+                {
+                    pkg = new PlannedPackage(name, type, tag) { IsResident = resident };
+                    packageByName.Add(name, pkg);
+                }
+                return pkg;
+            }
+
+            void AssignAsset(VFSBuildAssetNode node, PlannedPackage pkg)
+            {
+                if (assetToPackage.TryGetValue(node.GraphKey, out PlannedPackage prev))
+                {
+                    if (ReferenceEquals(prev, pkg))
+                        return;
+                    prev.Assets.Remove(node);
+                }
+                pkg.Assets.Add(node);
+                assetToPackage[node.GraphKey] = pkg;
+            }
+
+            // 1. 收集所有项目自定义 Shader -> 统一收拢进常驻 vfs_custom_shaders
+            foreach (VFSBuildAssetNode node in assetGraph.Values)
+            {
+                if (node.Category == VFSBuildAssetCategory.CustomShader)
+                {
+                    PlannedPackage shaderPkg = GetOrCreatePackage(
+                        VFSManifest.CustomShadersPackageName,
+                        VFSPackageType.AssetBundle,
+                        "CustomShaders",
+                        resident: true);
+                    AssignAsset(node, shaderPkg);
+                }
+            }
+
+            // 2. 分配所有显式节点（RawFile / Scene / 显式普通资产）
+            var explicitNodes = new List<VFSBuildAssetNode>();
+            foreach (VFSBuildAssetNode node in assetGraph.Values)
+            {
+                if (node.IsExplicit)
+                    explicitNodes.Add(node);
+            }
+            explicitNodes.Sort((a, b) => string.Compare(a.GraphKey, b.GraphKey, StringComparison.OrdinalIgnoreCase));
+
+            for (int i = 0; i < explicitNodes.Count; i++)
+            {
+                VFSBuildAssetNode node = explicitNodes[i];
+                if (node.Category == VFSBuildAssetCategory.CustomShader)
+                    continue;
+
+                if (node.Category == VFSBuildAssetCategory.RawFile)
+                {
+                    string rawPkgName = $"raw_{node.Guid.ToLowerInvariant()}";
+                    PlannedPackage pkg = GetOrCreatePackage(rawPkgName, VFSPackageType.RawFile, "RawFile");
+                    AssignAsset(node, pkg);
+                    continue;
+                }
+
+                if (node.Category == VFSBuildAssetCategory.Scene)
+                {
+                    string scenePkgName = $"scene_{node.Guid.ToLowerInvariant()}";
+                    PlannedPackage pkg = GetOrCreatePackage(scenePkgName, VFSPackageType.SceneBundle, "Scene");
+                    AssignAsset(node, pkg);
+                    continue;
+                }
+
+                // 显式普通资产：若全部显式落点均归属同一“合并打包”目录，归入目录包；否则 1 资产 = 1 包
+                string mergedFolder = node.SingleMergedFolderVfsPath;
+                if (!string.IsNullOrEmpty(mergedFolder))
+                {
+                    string dirHash = VFSUtility.ComputeMd5Hex(mergedFolder.ToLowerInvariant()).Substring(0, 12);
+                    string folderPkgName = $"folder_{dirHash}";
+                    PlannedPackage pkg = GetOrCreatePackage(folderPkgName, VFSPackageType.AssetBundle, $"FolderMerge:{mergedFolder}");
+                    AssignAsset(node, pkg);
+                }
+                else
+                {
+                    string assetPkgName = $"asset_{node.Guid.ToLowerInvariant()}";
+                    PlannedPackage pkg = GetOrCreatePackage(assetPkgName, VFSPackageType.AssetBundle, "ExplicitAsset");
+                    AssignAsset(node, pkg);
+                }
+            }
+
+            // 2b. 检测真实资产级循环引用（如 PrefabA <-> PrefabB 互相引用）：
+            // 将强连通分量（SCC）内互相引用的普通资产自动合并到同一个包，避免产生无法打破的包级死循环。
+            result.MergedAssetCycleCount = MergeTrueAssetCycles(assetGraph, packageByName, assetToPackage, GetOrCreatePackage, AssignAsset);
+
+            // 3. 统计所有隐式依赖被哪些“已分配包（显式包 + 常驻 Shader 包 + 合并循环包）”直接/间接引用
+            //    遇到归属其他已分配包的节点立即截断，不穿透到其他显式包内部，杜绝假共享拆包。
+            var implicitReferrers = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (PlannedPackage rootPkg in packageByName.Values.OrderBy(p => p.PackageName, StringComparer.OrdinalIgnoreCase))
+            {
+                if (rootPkg.PackageType == VFSPackageType.RawFile)
+                    continue;
+
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < rootPkg.Assets.Count; i++)
+                    visited.Add(rootPkg.Assets[i].Guid);
+
+                for (int i = 0; i < rootPkg.Assets.Count; i++)
+                    CollectImplicitReferrersDfs(rootPkg.Assets[i], rootPkg.PackageName, assetGraph, assetToPackage, visited, implicitReferrers);
+            }
+
+            // 4. 筛选共享隐式依赖（引用包数 >= 2）
+            var sharedNodes = new List<VFSBuildAssetNode>();
+            foreach (KeyValuePair<string, HashSet<string>> kvp in implicitReferrers)
+            {
+                if (kvp.Value.Count < 2)
+                    continue;
+                if (assetToPackage.ContainsKey(kvp.Key))
+                    continue;
+                if (assetGraph.TryGetValue(kvp.Key, out VFSBuildAssetNode node))
+                    sharedNodes.Add(node);
+            }
+            sharedNodes.Sort((a, b) => string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase));
+
+            // 4a. 大共享单文件按 GUID 自动独立；其余先按物理目录归组
+            var dirSharedGroups = new Dictionary<string, List<VFSBuildAssetNode>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < sharedNodes.Count; i++)
+            {
+                VFSBuildAssetNode node = sharedNodes[i];
+                if (options.LargeSharedAssetThresholdBytes > 0 && node.FileSizeBytes >= options.LargeSharedAssetThresholdBytes)
+                {
+                    string bigName = $"shared_large_{node.Guid.ToLowerInvariant()}";
+                    PlannedPackage pkg = GetOrCreatePackage(bigName, VFSPackageType.AssetBundle, "SharedLarge");
+                    AssignAsset(node, pkg);
+                    continue;
+                }
+
+                if (!dirSharedGroups.TryGetValue(node.PhysicalDirectory, out List<VFSBuildAssetNode> list))
+                {
+                    list = new List<VFSBuildAssetNode>();
+                    dirSharedGroups.Add(node.PhysicalDirectory, list);
+                }
+                list.Add(node);
+            }
+
+            // 4b. 按自身 Unity 物理目录分配目录共享包（不再向上盲目猜父目录，避免跨模块非叶子污染）
+            var dirPackages = new List<(string dirPath, PlannedPackage pkg)>();
+            foreach (KeyValuePair<string, List<VFSBuildAssetNode>> kvp in dirSharedGroups.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                if (kvp.Value.Count == 0)
+                    continue;
+
+                string dirHash = VFSUtility.ComputeMd5Hex(kvp.Key.ToLowerInvariant()).Substring(0, 12);
+                string pkgName = $"shared_dir_{dirHash}";
+                PlannedPackage pkg = GetOrCreatePackage(pkgName, VFSPackageType.AssetBundle, $"SharedDir:{kvp.Key}");
+                for (int i = 0; i < kvp.Value.Count; i++)
+                    AssignAsset(kvp.Value[i], pkg);
+                dirPackages.Add((kvp.Key, pkg));
+            }
+
+            // 4c. 极小纯叶子 GUID 确定性哈希分桶：
+            // < TinyLeafBucketThreshold 且“无对外普通 Bundle 依赖”的纯叶子小共享目录包，
+            // 按资产自身 GUID 的 FNV-1a 确定性哈希装入固定桶（移动/重命名零跳桶、零造环、不拖大贴图、包数严格受桶数上限约束）。
+            int bucketCount = Math.Max(1, options.TinyLeafBucketCount);
+            if (options.TinyLeafBucketThresholdBytes > 0 && bucketCount > 0)
+            {
+                for (int i = 0; i < dirPackages.Count; i++)
+                {
+                    PlannedPackage dirPkg = dirPackages[i].pkg;
+                    if (dirPkg.Assets.Count == 0 || dirPkg.EstimatedSourceBytes >= options.TinyLeafBucketThresholdBytes)
+                        continue;
+
+                    if (!IsPureLeafSharedPackage(dirPkg, assetGraph, assetToPackage))
+                        continue;
+
+                    var assetsToMove = new List<VFSBuildAssetNode>(dirPkg.Assets);
+                    for (int a = 0; a < assetsToMove.Count; a++)
+                    {
+                        VFSBuildAssetNode leaf = assetsToMove[a];
+                        uint bucketIndex = VFSUtility.ComputeFnv1a32(leaf.Guid.ToLowerInvariant()) % (uint)bucketCount;
+                        string bucketName = $"vfs_shared_tiny_{bucketIndex:D2}";
+                        PlannedPackage bucketPkg = GetOrCreatePackage(bucketName, VFSPackageType.AssetBundle, "SharedTinyLeafBucket");
+                        AssignAsset(leaf, bucketPkg);
+                        result.TinyLeafBucketedAssetCount++;
+                    }
+
+                    if (dirPkg.Assets.Count == 0)
+                        packageByName.Remove(dirPkg.PackageName);
+                }
+            }
+
+            // 5. 构建包级依赖图并执行 DAG 拓扑环检测与自动破环
+            RebuildPackageDependencies(packageByName, assetGraph, assetToPackage);
+            result.BrokenCycleCount = BreakDependencyCycles(packageByName, assetGraph, assetToPackage);
+            PopulateInlinedImplicitAssets(packageByName, assetGraph, assetToPackage);
+
+            // 6. 清理空包并生成最终稳定排序结果
+            foreach (PlannedPackage pkg in packageByName.Values.OrderBy(p => p.PackageName, StringComparer.OrdinalIgnoreCase))
+            {
+                if (pkg.Assets.Count == 0)
+                    continue;
+                result.Packages.Add(pkg);
+            }
+
+            for (int i = 0; i < explicitNodes.Count; i++)
+            {
+                VFSBuildAssetNode node = explicitNodes[i];
+                if (!assetToPackage.TryGetValue(node.GraphKey, out PlannedPackage ownerPkg))
+                    continue;
+
+                VFSAssetKind kind = node.Category == VFSBuildAssetCategory.Scene
+                    ? VFSAssetKind.Scene
+                    : node.Category == VFSBuildAssetCategory.RawFile
+                        ? VFSAssetKind.RawFile
+                        : VFSAssetKind.Asset;
+
+                List<string> sortedPaths = node.VfsPaths
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                for (int p = 0; p < sortedPaths.Count; p++)
+                {
+                    result.ExplicitAssets.Add(new VFSAssetInfo(
+                        sortedPaths[p],
+                        node.Guid,
+                        node.UnityAssetPath,
+                        kind,
+                        ownerPkg.PackageName));
+                }
+            }
+
+            return result;
+        }
+
+        private static void CollectImplicitReferrersDfs(
+            VFSBuildAssetNode current,
+            string rootPackageName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assignedPackages,
+            HashSet<string> visited,
+            Dictionary<string, HashSet<string>> implicitReferrers)
+        {
+            foreach (string depGuid in current.DirectDependencies)
+            {
+                if (!visited.Add(depGuid))
+                    continue;
+                if (!graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                    continue;
+                if (depNode.Category == VFSBuildAssetCategory.CustomShader ||
+                    depNode.Category == VFSBuildAssetCategory.RawFile)
+                    continue;
+
+                // 遇到已归属其他包的资产立即截断，不穿透到对方包内部去误统计其独占依赖
+                if (assignedPackages.TryGetValue(depGuid, out PlannedPackage assignedPkg))
+                {
+                    if (!string.Equals(assignedPkg.PackageName, rootPackageName, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                else
+                {
+                    if (!implicitReferrers.TryGetValue(depGuid, out HashSet<string> refs))
+                    {
+                        refs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        implicitReferrers.Add(depGuid, refs);
+                    }
+                    refs.Add(rootPackageName);
+                }
+
+                CollectImplicitReferrersDfs(depNode, rootPackageName, graph, assignedPackages, visited, implicitReferrers);
+            }
+        }
+
+        /// <summary>
+        /// 判定该小共享包是否为“纯叶子包”：其内所有资产的直接/传递依赖除本包和常驻 Shader 包外，不依赖任何其他普通 Bundle。
+        /// </summary>
+        private static bool IsPureLeafSharedPackage(
+            PlannedPackage pkg,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var stack = new Stack<VFSBuildAssetNode>();
+            for (int i = 0; i < pkg.Assets.Count; i++)
+            {
+                visited.Add(pkg.Assets[i].Guid);
+                stack.Push(pkg.Assets[i]);
+            }
+
+            while (stack.Count > 0)
+            {
+                VFSBuildAssetNode current = stack.Pop();
+                foreach (string depGuid in current.DirectDependencies)
+                {
+                    if (!graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                        continue;
+
+                    if (assetToPackage.TryGetValue(depGuid, out PlannedPackage depPkg))
+                    {
+                        if (!ReferenceEquals(depPkg, pkg) && !depPkg.IsResident)
+                            return false;
+                    }
+
+                    if (visited.Add(depGuid))
+                        stack.Push(depNode);
+                }
+            }
+
+            return true;
+        }
+
+        private static void RebuildPackageDependencies(
+            Dictionary<string, PlannedPackage> packageByName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            foreach (PlannedPackage pkg in packageByName.Values)
+                pkg.DirectDependencies.Clear();
+
+            foreach (PlannedPackage pkg in packageByName.Values)
+            {
+                if (pkg.PackageType == VFSPackageType.RawFile)
+                    continue;
+
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var stack = new Stack<VFSBuildAssetNode>();
+                for (int i = 0; i < pkg.Assets.Count; i++)
+                {
+                    visited.Add(pkg.Assets[i].Guid);
+                    stack.Push(pkg.Assets[i]);
+                }
+
+                while (stack.Count > 0)
+                {
+                    VFSBuildAssetNode current = stack.Pop();
+                    foreach (string depGuid in current.DirectDependencies)
+                    {
+                        if (assetToPackage.TryGetValue(depGuid, out PlannedPackage depPkg))
+                        {
+                            if (!ReferenceEquals(depPkg, pkg))
+                                pkg.DirectDependencies.Add(depPkg.PackageName);
+                            continue;
+                        }
+
+                        if (visited.Add(depGuid) && graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                            stack.Push(depNode);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 使用 Tarjan 强连通分量（SCC）算法检测真实资产级循环引用（如 PrefabA <-> PrefabB 互引），
+        /// 将同一互引环内的普通资产自动合并到同一个包，彻底消除不可拆分的资产级循环依赖。
+        /// </summary>
+        private static int MergeTrueAssetCycles(
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> packageByName,
+            Dictionary<string, PlannedPackage> assetToPackage,
+            Func<string, VFSPackageType, string, bool, PlannedPackage> getOrCreatePackage,
+            Action<VFSBuildAssetNode, PlannedPackage> assignAsset)
+        {
+            int index = 0;
+            var indices = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var lowlink = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var onStack = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var stack = new Stack<string>();
+            var sccs = new List<List<VFSBuildAssetNode>>();
+
+            bool IsMergeableAsset(VFSBuildAssetNode n) =>
+                n != null && n.Category == VFSBuildAssetCategory.Asset;
+
+            void StrongConnect(string guid)
+            {
+                indices[guid] = index;
+                lowlink[guid] = index;
+                index++;
+                stack.Push(guid);
+                onStack.Add(guid);
+
+                if (graph.TryGetValue(guid, out VFSBuildAssetNode node))
+                {
+                    foreach (string depGuid in node.DirectDependencies)
+                    {
+                        if (!graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode) || !IsMergeableAsset(depNode))
+                            continue;
+
+                        if (!indices.ContainsKey(depGuid))
+                        {
+                            StrongConnect(depGuid);
+                            lowlink[guid] = Math.Min(lowlink[guid], lowlink[depGuid]);
+                        }
+                        else if (onStack.Contains(depGuid))
+                        {
+                            lowlink[guid] = Math.Min(lowlink[guid], indices[depGuid]);
+                        }
+                    }
+                }
+
+                if (lowlink[guid] == indices[guid])
+                {
+                    var component = new List<VFSBuildAssetNode>();
+                    while (true)
+                    {
+                        string w = stack.Pop();
+                        onStack.Remove(w);
+                        if (graph.TryGetValue(w, out VFSBuildAssetNode wNode))
+                            component.Add(wNode);
+                        if (string.Equals(w, guid, StringComparison.OrdinalIgnoreCase))
+                            break;
+                    }
+
+                    if (component.Count >= 2)
+                        sccs.Add(component);
+                }
+            }
+
+            foreach (VFSBuildAssetNode node in graph.Values.OrderBy(n => n.Guid, StringComparer.OrdinalIgnoreCase))
+            {
+                if (IsMergeableAsset(node) && !indices.ContainsKey(node.Guid))
+                    StrongConnect(node.Guid);
+            }
+
+            int mergedCycleCount = 0;
+            for (int i = 0; i < sccs.Count; i++)
+            {
+                List<VFSBuildAssetNode> comp = sccs[i];
+                comp.Sort((a, b) => string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase));
+
+                // 若环内资产尚未全部在同一包，则统一合入确定性包名（优先复用环内已分配的非默认合包，否则新建 cycle_merged_<首个GUID>）
+                PlannedPackage targetPkg = null;
+                var distinctAssigned = new HashSet<PlannedPackage>();
+                for (int a = 0; a < comp.Count; a++)
+                {
+                    if (assetToPackage.TryGetValue(comp[a].Guid, out PlannedPackage existing) && !existing.IsResident)
+                        distinctAssigned.Add(existing);
+                }
+
+                if (distinctAssigned.Count == 1)
+                {
+                    foreach (PlannedPackage p in distinctAssigned)
+                        targetPkg = p;
+                    // 若环内同时包含隐式资产，将隐式资产一并收入该包即可
+                    for (int a = 0; a < comp.Count; a++)
+                        assignAsset(comp[a], targetPkg);
+                    mergedCycleCount++;
+                    continue;
+                }
+
+                string mergedName = $"cycle_merged_{comp[0].Guid.ToLowerInvariant()}";
+                targetPkg = getOrCreatePackage(mergedName, VFSPackageType.AssetBundle, "AssetCycleMerged", false);
+                for (int a = 0; a < comp.Count; a++)
+                    assignAsset(comp[a], targetPkg);
+
+                // 清理被抽空的旧单资产包
+                foreach (PlannedPackage oldPkg in distinctAssigned)
+                {
+                    if (oldPkg.Assets.Count == 0)
+                        packageByName.Remove(oldPkg.PackageName);
+                }
+
+                mergedCycleCount++;
+            }
+
+            return mergedCycleCount;
+        }
+
+        private static void PopulateInlinedImplicitAssets(
+            Dictionary<string, PlannedPackage> packageByName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            foreach (PlannedPackage pkg in packageByName.Values)
+            {
+                pkg.InlinedImplicitAssets.Clear();
+                if (pkg.PackageType == VFSPackageType.RawFile)
+                    continue;
+
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var stack = new Stack<VFSBuildAssetNode>();
+                for (int i = 0; i < pkg.Assets.Count; i++)
+                {
+                    visited.Add(pkg.Assets[i].Guid);
+                    stack.Push(pkg.Assets[i]);
+                }
+
+                while (stack.Count > 0)
+                {
+                    VFSBuildAssetNode current = stack.Pop();
+                    foreach (string depGuid in current.DirectDependencies)
+                    {
+                        if (!visited.Add(depGuid))
+                            continue;
+                        if (assetToPackage.ContainsKey(depGuid))
+                            continue;
+                        if (!graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                            continue;
+                        if (depNode.Category == VFSBuildAssetCategory.CustomShader ||
+                            depNode.Category == VFSBuildAssetCategory.RawFile)
+                            continue;
+
+                        pkg.InlinedImplicitAssets.Add(depNode);
+                        stack.Push(depNode);
+                    }
+                }
+
+                pkg.InlinedImplicitAssets.Sort((a, b) => string.Compare(a.UnityAssetPath, b.UnityAssetPath, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        /// <summary>
+        /// 检测并打破包级循环依赖：
+        /// 1. 严禁拆分常驻包；
+        /// 2. 优先拆出环内聚合包中仅引发回边的部分资产；
+        /// 3. 若出现“交错全依赖环”（包内所有资产都依赖对方包），兜底拆出非默认最大包中的单个资产以保证 100% 收敛成无环 DAG。
+        /// </summary>
+        private static int BreakDependencyCycles(
+            Dictionary<string, PlannedPackage> packageByName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            int brokenCount = 0;
+            const int maxIterations = 256;
+
+            for (int iter = 0; iter < maxIterations; iter++)
+            {
+                if (!TryFindCycle(packageByName, out List<string> cyclePackages))
+                    break;
+
+                bool splitPerformed = false;
+
+                // 优先：局部拆分（在环内挑出包含最大肇事资产的聚合包，拆出其引发 pkg -> nextPkg 的肇事资产）
+                PlannedPackage bestPartialPkg = null;
+                List<VFSBuildAssetNode> bestPartialCulprits = null;
+                ulong bestPartialMaxBytes = 0;
+
+                for (int i = 0; i < cyclePackages.Count; i++)
+                {
+                    string pkgName = cyclePackages[i];
+                    string nextPkgName = cyclePackages[(i + 1) % cyclePackages.Count];
+                    PlannedPackage pkg = packageByName[pkgName];
+                    if (pkg.IsResident || pkg.Assets.Count <= 1)
+                        continue;
+
+                    var culpritAssets = new List<VFSBuildAssetNode>();
+                    ulong maxCulpritBytes = 0;
+                    for (int a = 0; a < pkg.Assets.Count; a++)
+                    {
+                        if (AssetDependsOnPackage(pkg.Assets[a], nextPkgName, graph, assetToPackage))
+                        {
+                            culpritAssets.Add(pkg.Assets[a]);
+                            if (pkg.Assets[a].FileSizeBytes > maxCulpritBytes)
+                                maxCulpritBytes = pkg.Assets[a].FileSizeBytes;
+                        }
+                    }
+
+                    if (culpritAssets.Count > 0 && culpritAssets.Count < pkg.Assets.Count)
+                    {
+                        if (bestPartialPkg == null || maxCulpritBytes > bestPartialMaxBytes)
+                        {
+                            bestPartialPkg = pkg;
+                            bestPartialCulprits = culpritAssets;
+                            bestPartialMaxBytes = maxCulpritBytes;
+                        }
+                    }
+                }
+
+                if (bestPartialPkg != null)
+                {
+                    // 优先将体积最大的肇事资产排在前面拆出，兼顾均匀分包
+                    bestPartialCulprits.Sort((a, b) =>
+                    {
+                        int cmp = b.FileSizeBytes.CompareTo(a.FileSizeBytes);
+                        return cmp != 0 ? cmp : string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase);
+                    });
+                    IsolateCycleAssets(bestPartialPkg, bestPartialCulprits, packageByName, assetToPackage);
+                    brokenCount++;
+                    splitPerformed = true;
+                }
+
+                // 兜底：若环内每个多资产包的所有资产都指向下一个包（交错全依赖环），从环内挑出体积最大的单个肇事资产拆出以保证包体更均匀
+                if (!splitPerformed)
+                {
+                    PlannedPackage bestPkg = null;
+                    VFSBuildAssetNode largestCulprit = null;
+
+                    for (int i = 0; i < cyclePackages.Count; i++)
+                    {
+                        string pkgName = cyclePackages[i];
+                        string nextPkgName = cyclePackages[(i + 1) % cyclePackages.Count];
+                        PlannedPackage pkg = packageByName[pkgName];
+                        if (pkg.IsResident || pkg.Assets.Count <= 1)
+                            continue;
+
+                        for (int a = 0; a < pkg.Assets.Count; a++)
+                        {
+                            VFSBuildAssetNode candidate = pkg.Assets[a];
+                            if (!AssetDependsOnPackage(candidate, nextPkgName, graph, assetToPackage))
+                                continue;
+
+                            if (largestCulprit == null ||
+                                candidate.FileSizeBytes > largestCulprit.FileSizeBytes ||
+                                (candidate.FileSizeBytes == largestCulprit.FileSizeBytes &&
+                                 string.Compare(candidate.Guid, largestCulprit.Guid, StringComparison.OrdinalIgnoreCase) < 0))
+                            {
+                                bestPkg = pkg;
+                                largestCulprit = candidate;
+                            }
+                        }
+                    }
+
+                    if (bestPkg != null && largestCulprit != null)
+                    {
+                        IsolateCycleAssets(bestPkg, new List<VFSBuildAssetNode> { largestCulprit }, packageByName, assetToPackage);
+                        brokenCount++;
+                        splitPerformed = true;
+                    }
+                }
+
+                if (!splitPerformed)
+                    break;
+
+                RebuildPackageDependencies(packageByName, graph, assetToPackage);
+            }
+
+            return brokenCount;
+        }
+
+        private static void IsolateCycleAssets(
+            PlannedPackage sourcePkg,
+            List<VFSBuildAssetNode> assetsToIsolate,
+            Dictionary<string, PlannedPackage> packageByName,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            for (int c = 0; c < assetsToIsolate.Count; c++)
+            {
+                VFSBuildAssetNode asset = assetsToIsolate[c];
+                sourcePkg.Assets.Remove(asset);
+                string isolatedName = $"shared_acyclic_{asset.Guid.ToLowerInvariant()}";
+                if (!packageByName.TryGetValue(isolatedName, out PlannedPackage isolated))
+                {
+                    isolated = new PlannedPackage(isolatedName, VFSPackageType.AssetBundle, "CycleBroken");
+                    packageByName.Add(isolatedName, isolated);
+                }
+                isolated.Assets.Add(asset);
+                assetToPackage[asset.Guid] = isolated;
+            }
+        }
+
+        private static bool AssetDependsOnPackage(
+            VFSBuildAssetNode root,
+            string targetPackageName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { root.Guid };
+            var stack = new Stack<VFSBuildAssetNode>();
+            stack.Push(root);
+
+            while (stack.Count > 0)
+            {
+                VFSBuildAssetNode current = stack.Pop();
+                foreach (string depGuid in current.DirectDependencies)
+                {
+                    if (assetToPackage.TryGetValue(depGuid, out PlannedPackage depPkg))
+                    {
+                        if (string.Equals(depPkg.PackageName, targetPackageName, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                        continue;
+                    }
+                    if (visited.Add(depGuid) && graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                        stack.Push(depNode);
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryFindCycle(Dictionary<string, PlannedPackage> packageByName, out List<string> cycle)
+        {
+            var color = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // 0=未访问, 1=访问中, 2=已完成
+            var path = new List<string>();
+
+            foreach (string name in packageByName.Keys)
+            {
+                if (color.TryGetValue(name, out int state) && state != 0)
+                    continue;
+
+                if (DfsFindCycle(name, packageByName, color, path, out cycle))
+                    return true;
+            }
+
+            cycle = null;
+            return false;
+        }
+
+        private static bool DfsFindCycle(
+            string current,
+            Dictionary<string, PlannedPackage> packageByName,
+            Dictionary<string, int> color,
+            List<string> path,
+            out List<string> cycle)
+        {
+            color[current] = 1;
+            path.Add(current);
+
+            if (packageByName.TryGetValue(current, out PlannedPackage pkg))
+            {
+                foreach (string dep in pkg.DirectDependencies)
+                {
+                    if (!packageByName.ContainsKey(dep))
+                        continue;
+
+                    color.TryGetValue(dep, out int depState);
+                    if (depState == 1)
+                    {
+                        int startIdx = path.FindIndex(p => string.Equals(p, dep, StringComparison.OrdinalIgnoreCase));
+                        cycle = path.GetRange(startIdx, path.Count - startIdx);
+                        return true;
+                    }
+
+                    if (depState == 0 && DfsFindCycle(dep, packageByName, color, path, out cycle))
+                        return true;
+                }
+            }
+
+            path.RemoveAt(path.Count - 1);
+            color[current] = 2;
+            cycle = null;
+            return false;
+        }
+    }
+}
