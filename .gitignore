@@ -16,6 +16,8 @@
 /[Bb]uilds/
 /[Aa]ssets/[Ss]treaming[Aa]ssets/
 /[Aa]ssets/[Ss]treaming[Aa]ssets.meta
+/[Aa]ssets/[Vv][Ff][Ss]/[Gg]enerated/
+/[Aa]ssets/[Vv][Ff][Ss]/[Gg]enerated.meta
 
 # 版本控制 / IDE 缓存与自动生成的工程文件
 /.svn/

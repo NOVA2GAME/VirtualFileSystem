@@ -54,18 +54,22 @@ namespace Nova.VFS.Editor
                 assetToPackage[node.GraphKey] = pkg;
             }
 
-            // 1. 收集所有项目自定义 Shader -> 统一收拢进常驻 vfs_custom_shaders
+            // 1. 收集所有项目自定义 Shader -> 按 GUID 确定性排序后统一收拢进常驻 vfs_custom_shaders
+            var customShaderNodes = new List<VFSBuildAssetNode>();
             foreach (VFSBuildAssetNode node in assetGraph.Values)
             {
                 if (node.Category == VFSBuildAssetCategory.CustomShader)
-                {
-                    PlannedPackage shaderPkg = GetOrCreatePackage(
-                        VFSManifest.CustomShadersPackageName,
-                        VFSPackageType.AssetBundle,
-                        "CustomShaders",
-                        resident: true);
-                    AssignAsset(node, shaderPkg);
-                }
+                    customShaderNodes.Add(node);
+            }
+            customShaderNodes.Sort((a, b) => string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase));
+            for (int i = 0; i < customShaderNodes.Count; i++)
+            {
+                PlannedPackage shaderPkg = GetOrCreatePackage(
+                    VFSManifest.CustomShadersPackageName,
+                    VFSPackageType.AssetBundle,
+                    "CustomShaders",
+                    resident: true);
+                AssignAsset(customShaderNodes[i], shaderPkg);
             }
 
             // 2. 分配所有显式节点（RawFile / Scene / 显式普通资产）
@@ -117,8 +121,14 @@ namespace Nova.VFS.Editor
             }
 
             // 2b. 检测真实资产级循环引用（如 PrefabA <-> PrefabB 互相引用）：
-            // 将强连通分量（SCC）内互相引用的普通资产自动合并到同一个包，避免产生无法打破的包级死循环。
-            result.MergedAssetCycleCount = MergeTrueAssetCycles(assetGraph, packageByName, assetToPackage, GetOrCreatePackage, AssignAsset);
+            // 将强连通分量（SCC）内互相引用的普通资产自动合并到同一个包，并记录不可拆分 SCC 原子映射，防止后续包级破环撕裂真环。
+            result.MergedAssetCycleCount = MergeTrueAssetCycles(
+                assetGraph,
+                packageByName,
+                assetToPackage,
+                GetOrCreatePackage,
+                AssignAsset,
+                out Dictionary<string, List<VFSBuildAssetNode>> sccByAssetGuid);
 
             // 3. 统计所有隐式依赖被哪些“已分配包（显式包 + 常驻 Shader 包 + 合并循环包）”直接/间接引用
             //    遇到归属其他已分配包的节点立即截断，不穿透到其他显式包内部，杜绝假共享拆包。
@@ -216,16 +226,21 @@ namespace Nova.VFS.Editor
                 }
             }
 
-            // 5. 构建包级依赖图并执行 DAG 拓扑环检测与自动破环
+            // 5. 构建包级依赖图并执行基于 SCC 原子单元的 DAG 拓扑环检测与自动破环（终态强制校验无环）
             RebuildPackageDependencies(packageByName, assetGraph, assetToPackage);
-            result.BrokenCycleCount = BreakDependencyCycles(packageByName, assetGraph, assetToPackage);
+            result.BrokenCycleCount = BreakDependencyCycles(packageByName, assetGraph, assetToPackage, sccByAssetGuid);
             PopulateInlinedImplicitAssets(packageByName, assetGraph, assetToPackage);
 
-            // 6. 清理空包并生成最终稳定排序结果
+            // 6. 清理空包并对包列表及各包内资产列表按确定性排序输出（消除跨机字典/枚举顺序漂移）
             foreach (PlannedPackage pkg in packageByName.Values.OrderBy(p => p.PackageName, StringComparer.OrdinalIgnoreCase))
             {
                 if (pkg.Assets.Count == 0)
                     continue;
+                pkg.Assets.Sort((a, b) =>
+                {
+                    int cmp = string.Compare(a.UnityAssetPath, b.UnityAssetPath, StringComparison.OrdinalIgnoreCase);
+                    return cmp != 0 ? cmp : string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase);
+                });
                 result.Packages.Add(pkg);
             }
 
@@ -376,15 +391,17 @@ namespace Nova.VFS.Editor
 
         /// <summary>
         /// 使用 Tarjan 强连通分量（SCC）算法检测真实资产级循环引用（如 PrefabA <-> PrefabB 互引），
-        /// 将同一互引环内的普通资产自动合并到同一个包，彻底消除不可拆分的资产级循环依赖。
+        /// 将同一互引环内的普通资产自动合并到同一个包，并输出不可拆分的 SCC 映射供后续包级破环保持真环完整。
         /// </summary>
         private static int MergeTrueAssetCycles(
             IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
             Dictionary<string, PlannedPackage> packageByName,
             Dictionary<string, PlannedPackage> assetToPackage,
             Func<string, VFSPackageType, string, bool, PlannedPackage> getOrCreatePackage,
-            Action<VFSBuildAssetNode, PlannedPackage> assignAsset)
+            Action<VFSBuildAssetNode, PlannedPackage> assignAsset,
+            out Dictionary<string, List<VFSBuildAssetNode>> sccByAssetGuid)
         {
+            sccByAssetGuid = new Dictionary<string, List<VFSBuildAssetNode>>(StringComparer.OrdinalIgnoreCase);
             int index = 0;
             var indices = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var lowlink = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -451,6 +468,9 @@ namespace Nova.VFS.Editor
             {
                 List<VFSBuildAssetNode> comp = sccs[i];
                 comp.Sort((a, b) => string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase));
+
+                for (int a = 0; a < comp.Count; a++)
+                    sccByAssetGuid[comp[a].Guid] = comp;
 
                 // 若环内资产尚未全部在同一包，则统一合入确定性包名（优先复用环内已分配的非默认合包，否则新建 cycle_merged_<首个GUID>）
                 PlannedPackage targetPkg = null;
@@ -533,19 +553,41 @@ namespace Nova.VFS.Editor
             }
         }
 
+        private sealed class AtomicAssetUnit
+        {
+            public readonly string UnitKey;
+            public readonly List<VFSBuildAssetNode> Assets;
+            public readonly ulong MaxAssetBytes;
+
+            public AtomicAssetUnit(List<VFSBuildAssetNode> assets)
+            {
+                Assets = assets;
+                UnitKey = assets[0].Guid;
+                ulong maxBytes = 0;
+                for (int i = 0; i < assets.Count; i++)
+                {
+                    if (assets[i].FileSizeBytes > maxBytes)
+                        maxBytes = assets[i].FileSizeBytes;
+                }
+                MaxAssetBytes = maxBytes;
+            }
+        }
+
         /// <summary>
-        /// 检测并打破包级循环依赖：
-        /// 1. 严禁拆分常驻包；
-        /// 2. 优先拆出环内聚合包中仅引发回边的部分资产；
-        /// 3. 若出现“交错全依赖环”（包内所有资产都依赖对方包），兜底拆出非默认最大包中的单个资产以保证 100% 收敛成无环 DAG。
+        /// 检测并打破包级循环依赖（以 Tarjan 强连通分量 SCC 为不可拆分的最小原子单位）：
+        /// 1. 严禁拆分常驻包与单 SCC 单元包（杜绝撕裂已合并的真实资产互引环）；
+        /// 2. 优先拆出环内聚合包中仅引发回边的部分原子单元；
+        /// 3. 若出现“交错全依赖环”（包内所有原子单元均指向下一个包），兜底拆出单个体积最大的肇事原子单元；
+        /// 4. 破环结束后强制校验终态 DAG，若仍残留环则直接抛异常阻断构建。
         /// </summary>
         private static int BreakDependencyCycles(
             Dictionary<string, PlannedPackage> packageByName,
             IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
-            Dictionary<string, PlannedPackage> assetToPackage)
+            Dictionary<string, PlannedPackage> assetToPackage,
+            Dictionary<string, List<VFSBuildAssetNode>> sccByAssetGuid)
         {
             int brokenCount = 0;
-            const int maxIterations = 256;
+            int maxIterations = Math.Max(256, assetToPackage.Count * 2);
 
             for (int iter = 0; iter < maxIterations; iter++)
             {
@@ -554,9 +596,9 @@ namespace Nova.VFS.Editor
 
                 bool splitPerformed = false;
 
-                // 优先：局部拆分（在环内挑出包含最大肇事资产的聚合包，拆出其引发 pkg -> nextPkg 的肇事资产）
+                // 优先：局部拆分（在环内挑出包含最大肇事单元的聚合包，拆出其引发 pkg -> nextPkg 的肇事原子单元）
                 PlannedPackage bestPartialPkg = null;
-                List<VFSBuildAssetNode> bestPartialCulprits = null;
+                List<AtomicAssetUnit> bestPartialCulprits = null;
                 ulong bestPartialMaxBytes = 0;
 
                 for (int i = 0; i < cyclePackages.Count; i++)
@@ -564,27 +606,34 @@ namespace Nova.VFS.Editor
                     string pkgName = cyclePackages[i];
                     string nextPkgName = cyclePackages[(i + 1) % cyclePackages.Count];
                     PlannedPackage pkg = packageByName[pkgName];
-                    if (pkg.IsResident || pkg.Assets.Count <= 1)
+                    if (pkg.IsResident)
                         continue;
 
-                    var culpritAssets = new List<VFSBuildAssetNode>();
+                    List<AtomicAssetUnit> units = CollectPackageUnits(pkg, sccByAssetGuid);
+                    if (units.Count <= 1)
+                        continue;
+
+                    var culpritUnits = new List<AtomicAssetUnit>();
                     ulong maxCulpritBytes = 0;
-                    for (int a = 0; a < pkg.Assets.Count; a++)
+                    for (int u = 0; u < units.Count; u++)
                     {
-                        if (AssetDependsOnPackage(pkg.Assets[a], nextPkgName, graph, assetToPackage))
+                        if (UnitDependsOnPackage(units[u], nextPkgName, graph, assetToPackage))
                         {
-                            culpritAssets.Add(pkg.Assets[a]);
-                            if (pkg.Assets[a].FileSizeBytes > maxCulpritBytes)
-                                maxCulpritBytes = pkg.Assets[a].FileSizeBytes;
+                            culpritUnits.Add(units[u]);
+                            if (units[u].MaxAssetBytes > maxCulpritBytes)
+                                maxCulpritBytes = units[u].MaxAssetBytes;
                         }
                     }
 
-                    if (culpritAssets.Count > 0 && culpritAssets.Count < pkg.Assets.Count)
+                    if (culpritUnits.Count > 0 && culpritUnits.Count < units.Count)
                     {
-                        if (bestPartialPkg == null || maxCulpritBytes > bestPartialMaxBytes)
+                        if (bestPartialPkg == null ||
+                            maxCulpritBytes > bestPartialMaxBytes ||
+                            (maxCulpritBytes == bestPartialMaxBytes &&
+                             string.Compare(pkg.PackageName, bestPartialPkg.PackageName, StringComparison.OrdinalIgnoreCase) < 0))
                         {
                             bestPartialPkg = pkg;
-                            bestPartialCulprits = culpritAssets;
+                            bestPartialCulprits = culpritUnits;
                             bestPartialMaxBytes = maxCulpritBytes;
                         }
                     }
@@ -592,41 +641,45 @@ namespace Nova.VFS.Editor
 
                 if (bestPartialPkg != null)
                 {
-                    // 优先将体积最大的肇事资产排在前面拆出，兼顾均匀分包
+                    // 优先将体积最大的肇事原子单元排在前面拆出，兼顾均匀分包与确定性
                     bestPartialCulprits.Sort((a, b) =>
                     {
-                        int cmp = b.FileSizeBytes.CompareTo(a.FileSizeBytes);
-                        return cmp != 0 ? cmp : string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase);
+                        int cmp = b.MaxAssetBytes.CompareTo(a.MaxAssetBytes);
+                        return cmp != 0 ? cmp : string.Compare(a.UnitKey, b.UnitKey, StringComparison.OrdinalIgnoreCase);
                     });
-                    IsolateCycleAssets(bestPartialPkg, bestPartialCulprits, packageByName, assetToPackage);
+                    IsolateCycleUnits(bestPartialPkg, bestPartialCulprits, packageByName, assetToPackage);
                     brokenCount++;
                     splitPerformed = true;
                 }
 
-                // 兜底：若环内每个多资产包的所有资产都指向下一个包（交错全依赖环），从环内挑出体积最大的单个肇事资产拆出以保证包体更均匀
+                // 兜底：若环内每个多单元包的所有原子单元都指向下一个包（交错全依赖环），挑出单个体积最大的肇事原子单元整体拆出
                 if (!splitPerformed)
                 {
                     PlannedPackage bestPkg = null;
-                    VFSBuildAssetNode largestCulprit = null;
+                    AtomicAssetUnit largestCulprit = null;
 
                     for (int i = 0; i < cyclePackages.Count; i++)
                     {
                         string pkgName = cyclePackages[i];
                         string nextPkgName = cyclePackages[(i + 1) % cyclePackages.Count];
                         PlannedPackage pkg = packageByName[pkgName];
-                        if (pkg.IsResident || pkg.Assets.Count <= 1)
+                        if (pkg.IsResident)
                             continue;
 
-                        for (int a = 0; a < pkg.Assets.Count; a++)
+                        List<AtomicAssetUnit> units = CollectPackageUnits(pkg, sccByAssetGuid);
+                        if (units.Count <= 1)
+                            continue;
+
+                        for (int u = 0; u < units.Count; u++)
                         {
-                            VFSBuildAssetNode candidate = pkg.Assets[a];
-                            if (!AssetDependsOnPackage(candidate, nextPkgName, graph, assetToPackage))
+                            AtomicAssetUnit candidate = units[u];
+                            if (!UnitDependsOnPackage(candidate, nextPkgName, graph, assetToPackage))
                                 continue;
 
                             if (largestCulprit == null ||
-                                candidate.FileSizeBytes > largestCulprit.FileSizeBytes ||
-                                (candidate.FileSizeBytes == largestCulprit.FileSizeBytes &&
-                                 string.Compare(candidate.Guid, largestCulprit.Guid, StringComparison.OrdinalIgnoreCase) < 0))
+                                candidate.MaxAssetBytes > largestCulprit.MaxAssetBytes ||
+                                (candidate.MaxAssetBytes == largestCulprit.MaxAssetBytes &&
+                                 string.Compare(candidate.UnitKey, largestCulprit.UnitKey, StringComparison.OrdinalIgnoreCase) < 0))
                             {
                                 bestPkg = pkg;
                                 largestCulprit = candidate;
@@ -636,7 +689,7 @@ namespace Nova.VFS.Editor
 
                     if (bestPkg != null && largestCulprit != null)
                     {
-                        IsolateCycleAssets(bestPkg, new List<VFSBuildAssetNode> { largestCulprit }, packageByName, assetToPackage);
+                        IsolateCycleUnits(bestPkg, new List<AtomicAssetUnit> { largestCulprit }, packageByName, assetToPackage);
                         brokenCount++;
                         splitPerformed = true;
                     }
@@ -648,27 +701,99 @@ namespace Nova.VFS.Editor
                 RebuildPackageDependencies(packageByName, graph, assetToPackage);
             }
 
+            // 终态强制 DAG 门禁：无论何种原因退出循环，若仍存在残环必须立刻报错阻断，绝不静默输出带环计划
+            if (TryFindCycle(packageByName, out List<string> remainingCycle))
+            {
+                string cycleChain = string.Join(" -> ", remainingCycle) + " -> " + remainingCycle[0];
+                throw new InvalidOperationException($"自动分包破环后仍存在无法消除的包级循环依赖: {cycleChain}");
+            }
+
             return brokenCount;
         }
 
-        private static void IsolateCycleAssets(
+        private static List<AtomicAssetUnit> CollectPackageUnits(
+            PlannedPackage pkg,
+            Dictionary<string, List<VFSBuildAssetNode>> sccByAssetGuid)
+        {
+            var units = new List<AtomicAssetUnit>();
+            var handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pkgGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < pkg.Assets.Count; i++)
+                pkgGuids.Add(pkg.Assets[i].Guid);
+
+            for (int i = 0; i < pkg.Assets.Count; i++)
+            {
+                VFSBuildAssetNode asset = pkg.Assets[i];
+                if (!handled.Add(asset.Guid))
+                    continue;
+
+                if (sccByAssetGuid != null && sccByAssetGuid.TryGetValue(asset.Guid, out List<VFSBuildAssetNode> sccGroup))
+                {
+                    var memberList = new List<VFSBuildAssetNode>(sccGroup.Count);
+                    for (int m = 0; m < sccGroup.Count; m++)
+                    {
+                        if (pkgGuids.Contains(sccGroup[m].Guid))
+                        {
+                            handled.Add(sccGroup[m].Guid);
+                            memberList.Add(sccGroup[m]);
+                        }
+                    }
+                    if (memberList.Count > 0)
+                    {
+                        memberList.Sort((a, b) => string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase));
+                        units.Add(new AtomicAssetUnit(memberList));
+                    }
+                }
+                else
+                {
+                    units.Add(new AtomicAssetUnit(new List<VFSBuildAssetNode> { asset }));
+                }
+            }
+
+            units.Sort((a, b) => string.Compare(a.UnitKey, b.UnitKey, StringComparison.OrdinalIgnoreCase));
+            return units;
+        }
+
+        private static bool UnitDependsOnPackage(
+            AtomicAssetUnit unit,
+            string targetPackageName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            for (int i = 0; i < unit.Assets.Count; i++)
+            {
+                if (AssetDependsOnPackage(unit.Assets[i], targetPackageName, graph, assetToPackage))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void IsolateCycleUnits(
             PlannedPackage sourcePkg,
-            List<VFSBuildAssetNode> assetsToIsolate,
+            List<AtomicAssetUnit> unitsToIsolate,
             Dictionary<string, PlannedPackage> packageByName,
             Dictionary<string, PlannedPackage> assetToPackage)
         {
-            for (int c = 0; c < assetsToIsolate.Count; c++)
+            for (int u = 0; u < unitsToIsolate.Count; u++)
             {
-                VFSBuildAssetNode asset = assetsToIsolate[c];
-                sourcePkg.Assets.Remove(asset);
-                string isolatedName = $"shared_acyclic_{asset.Guid.ToLowerInvariant()}";
+                AtomicAssetUnit unit = unitsToIsolate[u];
+                string isolatedName = unit.Assets.Count == 1
+                    ? $"shared_acyclic_{unit.UnitKey.ToLowerInvariant()}"
+                    : $"cycle_acyclic_{unit.UnitKey.ToLowerInvariant()}";
                 if (!packageByName.TryGetValue(isolatedName, out PlannedPackage isolated))
                 {
                     isolated = new PlannedPackage(isolatedName, VFSPackageType.AssetBundle, "CycleBroken");
                     packageByName.Add(isolatedName, isolated);
                 }
-                isolated.Assets.Add(asset);
-                assetToPackage[asset.Guid] = isolated;
+
+                for (int a = 0; a < unit.Assets.Count; a++)
+                {
+                    VFSBuildAssetNode asset = unit.Assets[a];
+                    sourcePkg.Assets.Remove(asset);
+                    if (!isolated.Assets.Contains(asset))
+                        isolated.Assets.Add(asset);
+                    assetToPackage[asset.Guid] = isolated;
+                }
             }
         }
 
@@ -705,9 +830,12 @@ namespace Nova.VFS.Editor
         {
             var color = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // 0=未访问, 1=访问中, 2=已完成
             var path = new List<string>();
+            var sortedNames = new List<string>(packageByName.Keys);
+            sortedNames.Sort(StringComparer.OrdinalIgnoreCase);
 
-            foreach (string name in packageByName.Keys)
+            for (int i = 0; i < sortedNames.Count; i++)
             {
+                string name = sortedNames[i];
                 if (color.TryGetValue(name, out int state) && state != 0)
                     continue;
 
@@ -729,10 +857,13 @@ namespace Nova.VFS.Editor
             color[current] = 1;
             path.Add(current);
 
-            if (packageByName.TryGetValue(current, out PlannedPackage pkg))
+            if (packageByName.TryGetValue(current, out PlannedPackage pkg) && pkg.DirectDependencies.Count > 0)
             {
-                foreach (string dep in pkg.DirectDependencies)
+                var sortedDeps = new List<string>(pkg.DirectDependencies);
+                sortedDeps.Sort(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < sortedDeps.Count; i++)
                 {
+                    string dep = sortedDeps[i];
                     if (!packageByName.ContainsKey(dep))
                         continue;
 

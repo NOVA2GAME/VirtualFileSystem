@@ -1,7 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
 using NUnit.Framework;
 using Nova.VFS.Editor;
+using UnityEngine;
+using UnityEngine.TestTools;
 
 namespace Nova.VFS.Tests.EditMode
 {
@@ -287,6 +292,301 @@ namespace Nova.VFS.Tests.EditMode
             Assert.IsTrue(xml.Contains("ResVersion=\"res_05\""));
             Assert.IsTrue(xml.Contains("BuildTime=\""));
             Assert.IsFalse(xml.Contains("BuildUtc="));
+        }
+
+        [Test]
+        public void DeploymentUtility_DeleteBuiltVersion_AbortsOrphanCleanupWhenAnotherManifestIsUnreadable()
+        {
+            // P0-1 回归：存在 v1 与 v2，v2 清单损坏或被独占锁定时删除 v1，必须 Fail-Closed 跳过孤儿 .pkg 删除，绝不误删 v2 独占/共享包。
+            string tempRepo = Path.Combine(Path.GetTempPath(), "NovaVFS_FailClosedTest_" + Guid.NewGuid().ToString("N"));
+            string prevOverride = VFSEditorPaths.TestBuildOutputDirectoryOverride;
+            VFSEditorPaths.TestBuildOutputDirectoryOverride = tempRepo;
+
+            try
+            {
+                string pkgDir = Path.Combine(tempRepo, VFSPaths.PackagesFolderName);
+                Directory.CreateDirectory(pkgDir);
+
+                var sharedPkg = new VFSPackageInfo("pkg_shared", VFSPackageType.RawFile, VFSUtility.ComputeMd5Hex("shared"), 16, false, null);
+                var v1OnlyPkg = new VFSPackageInfo("pkg_v1", VFSPackageType.RawFile, VFSUtility.ComputeMd5Hex("v1"), 16, false, null);
+                var v2OnlyPkg = new VFSPackageInfo("pkg_v2", VFSPackageType.RawFile, VFSUtility.ComputeMd5Hex("v2"), 16, false, null);
+
+                string sharedPath = Path.Combine(pkgDir, sharedPkg.FileName);
+                string v1OnlyPath = Path.Combine(pkgDir, v1OnlyPkg.FileName);
+                string v2OnlyPath = Path.Combine(pkgDir, v2OnlyPkg.FileName);
+                File.WriteAllBytes(sharedPath, new byte[16]);
+                File.WriteAllBytes(v1OnlyPath, new byte[16]);
+                File.WriteAllBytes(v2OnlyPath, new byte[16]);
+
+                void WriteArchiveManifest(string resVer, params VFSPackageInfo[] pkgs)
+                {
+                    string dir = Path.Combine(tempRepo, VFSPaths.ManifestFolderName, resVer);
+                    Directory.CreateDirectory(dir);
+                    byte[] bin = new VFSManifest(resVer, 1700000000L, pkgs, Array.Empty<VFSAssetInfo>()).ToBinary();
+                    File.WriteAllBytes(Path.Combine(dir, VFSPaths.ManifestBinaryFileName), bin);
+                    File.WriteAllText(Path.Combine(dir, VFSPaths.ManifestHashFileName), VFSUtility.ComputeMd5Hex(bin), new UTF8Encoding(false));
+                }
+
+                WriteArchiveManifest("v1", sharedPkg, v1OnlyPkg);
+                WriteArchiveManifest("v2", sharedPkg, v2OnlyPkg);
+                File.WriteAllText(Path.Combine(tempRepo, VFSPaths.VersionFileName), "v2", new UTF8Encoding(false));
+
+                // 破坏 v2 的二进制清单（模拟损坏或格式不兼容）
+                string v2BinPath = Path.Combine(tempRepo, VFSPaths.ManifestFolderName, "v2", VFSPaths.ManifestBinaryFileName);
+                File.WriteAllBytes(v2BinPath, new byte[] { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 });
+
+                // 1. 预估阶段即应识别不可读清单并跳过孤儿统计
+                OrphanCleanupResult preview = VFSDeploymentUtility.PreviewDeleteVersionOrphans(VFSEditorPaths.CurrentAppVersion, "v1");
+                Assert.IsTrue(preview.SkippedDueToUnreadableManifests, "存在不可读历史清单时预览必须标记跳过孤儿清理。");
+                Assert.AreEqual(0, preview.DeletedPackageCount);
+
+                // 2. 实际删除 v1 时必须 Fail-Closed：删除 v1 清单，但绝不误删 v2 独占包和共享包
+                LogAssert.Expect(LogType.Error, new Regex(@"已中止孤儿 \.pkg 回收"));
+                bool deleted = VFSDeploymentUtility.DeleteBuiltVersion("v1", out OrphanCleanupResult cleaned);
+                Assert.IsTrue(deleted);
+                Assert.IsTrue(cleaned.SkippedDueToUnreadableManifests, "实际删除必须因 v2 清单不可读而中止孤儿 .pkg 清理。");
+                Assert.AreEqual(0, cleaned.DeletedPackageCount);
+
+                Assert.IsFalse(Directory.Exists(Path.Combine(tempRepo, VFSPaths.ManifestFolderName, "v1")));
+                Assert.IsTrue(File.Exists(v2OnlyPath), "Fail-Closed 保护：绝不能误删 v2 独占包。");
+                Assert.IsTrue(File.Exists(sharedPath), "Fail-Closed 保护：绝不能误删共享包。");
+                Assert.IsTrue(File.Exists(v1OnlyPath), "Fail-Closed 保护：任一清单不可读时应保留全部 .pkg 待人工修复。");
+            }
+            finally
+            {
+                VFSEditorPaths.TestBuildOutputDirectoryOverride = prevOverride;
+                try
+                {
+                    if (Directory.Exists(tempRepo))
+                        Directory.Delete(tempRepo, recursive: true);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        [Test]
+        public void BinaryManifest_IsDeterministicAcrossBuildTimes()
+        {
+            // 同内容跨时间构建产出确定性二进制字节与 MD5，构建时间与机器码仅记录在可读 XML 报告中。
+            var pkg = new VFSPackageInfo("pkg_a", VFSPackageType.AssetBundle, VFSUtility.ComputeMd5Hex("data"), 1024, false, new[] { "dep_a", "dep_b" });
+            var asset = new VFSAssetInfo("UI/Main", "guid_1", "Assets/UI/Main.prefab", VFSAssetKind.Asset, "pkg_a");
+
+            var m1 = new VFSManifest("1.0.0", 1700000000L, new[] { pkg }, new[] { asset }, appVersion: "2.0.0");
+            var m2 = new VFSManifest("1.0.0", 1800000999L, new[] { pkg }, new[] { asset }, appVersion: "2.0.0");
+
+            byte[] bin1 = m1.ToBinary();
+            byte[] bin2 = m2.ToBinary();
+            CollectionAssert.AreEqual(bin1, bin2, "同内容跨时间构建的二进制清单字节必须完全一致。");
+            Assert.AreEqual(VFSUtility.ComputeMd5Hex(bin1), VFSUtility.ComputeMd5Hex(bin2));
+
+            VFSManifest decoded = VFSManifest.FromBinary(bin1);
+            Assert.AreEqual(0L, decoded.BuildTimestampUtc);
+            Assert.AreEqual("2.0.0", decoded.AppVersion);
+            Assert.AreEqual("1.0.0", decoded.Version);
+
+            string xml1 = m1.ToXmlReport("MACHINE_A");
+            string xml2 = m2.ToXmlReport("MACHINE_B");
+            Assert.IsTrue(xml1.Contains("encoding=\"utf-8\""), "XML 报告声明编码应为 utf-8，与落盘文件编码一致。");
+            Assert.IsTrue(xml1.Contains("BuildMachineId=\"MACHINE_A\""));
+            Assert.IsTrue(xml2.Contains("BuildMachineId=\"MACHINE_B\""));
+            Assert.AreNotEqual(xml1, xml2, "XML 报告应记录各自的构建时间与机器码。");
+        }
+
+        [Test]
+        public void DeploymentUtility_ResolvesBuildTimeFromXmlReportOrBinMtime_AndSyncLinkXmlIsIdempotent()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "NovaVFS_P2_9_Test_" + Guid.NewGuid().ToString("N"));
+            string prevOverride = VFSEditorPaths.TestBuildOutputDirectoryOverride;
+            VFSEditorPaths.TestBuildOutputDirectoryOverride = tempDir;
+
+            try
+            {
+                // 1. 有 XML 报告时从 XML 头部 BuildTime 解析构建时间
+                long expectedUtc = new DateTimeOffset(new DateTime(2026, 12, 19, 15, 30, 0, DateTimeKind.Local)).ToUnixTimeSeconds();
+                var m = new VFSManifest("r_xml_time", expectedUtc, Array.Empty<VFSPackageInfo>(), Array.Empty<VFSAssetInfo>(), appVersion: "1.0.0");
+                string verDir = Path.Combine(tempDir, VFSPaths.ManifestFolderName, "r_xml_time");
+                Directory.CreateDirectory(verDir);
+                byte[] bin = m.ToBinary();
+                string binPath = Path.Combine(verDir, VFSPaths.ManifestBinaryFileName);
+                string xmlPath = Path.Combine(verDir, VFSPaths.ManifestXmlReportFileName);
+                File.WriteAllBytes(binPath, bin);
+                File.WriteAllText(Path.Combine(verDir, VFSPaths.ManifestHashFileName), VFSUtility.ComputeMd5Hex(bin), new UTF8Encoding(false));
+                File.WriteAllText(xmlPath, m.ToXmlReport("BUILD_CI"), new UTF8Encoding(false));
+
+                List<VFSBuiltVersionInfo> versions = VFSDeploymentUtility.ListBuiltVersions("1.0.0");
+                Assert.AreEqual(1, versions.Count);
+                Assert.AreEqual(expectedUtc, versions[0].BuildTimestampUtc, "历史列表应优先从 vfs_manifest_report.xml 解析准确构建时间。");
+
+                // 2. 删除 XML 报告后，直接兜底使用 .bin 文件修改时间
+                File.Delete(xmlPath);
+                DateTime fallbackMtimeUtc = new DateTime(2026, 12, 20, 8, 15, 30, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(binPath, fallbackMtimeUtc);
+                List<VFSBuiltVersionInfo> fallbackVersions = VFSDeploymentUtility.ListBuiltVersions("1.0.0");
+                Assert.AreEqual(1, fallbackVersions.Count);
+                Assert.AreEqual(
+                    new DateTimeOffset(fallbackMtimeUtc, TimeSpan.Zero).ToUnixTimeSeconds(),
+                    fallbackVersions[0].BuildTimestampUtc,
+                    "XML 报告缺失时应直接兜底使用 vfs_manifest.bin 的修改时间。");
+
+                // 3. 验证 SyncGeneratedLinkXmlToAssets 仅在内容变化时写盘
+                string srcCache = Path.Combine(tempDir, "cache");
+                Directory.CreateDirectory(srcCache);
+                string dstLink = Path.Combine(tempDir, "AssetsOut", "link.xml");
+                File.WriteAllText(Path.Combine(srcCache, "link.xml"), "<linker><assembly fullname=\"Test\" preserve=\"all\"/></linker>", new UTF8Encoding(false));
+
+                Assert.IsTrue(VFSBuildPipeline.SyncGeneratedLinkXmlToAssets(srcCache, dstLink), "首次同步应写出 link.xml 并返回 true。");
+                Assert.IsTrue(File.Exists(dstLink));
+                Assert.IsFalse(VFSBuildPipeline.SyncGeneratedLinkXmlToAssets(srcCache, dstLink), "内容未变化时重复同步应返回 false，避免脏变更。");
+
+                File.WriteAllText(Path.Combine(srcCache, "link.xml"), "<linker><assembly fullname=\"Test2\" preserve=\"all\"/></linker>", new UTF8Encoding(false));
+                Assert.IsTrue(VFSBuildPipeline.SyncGeneratedLinkXmlToAssets(srcCache, dstLink), "内容变化后同步应更新文件并返回 true。");
+                Assert.IsTrue(File.ReadAllText(dstLink, Encoding.UTF8).Contains("Test2"));
+            }
+            finally
+            {
+                VFSEditorPaths.TestBuildOutputDirectoryOverride = prevOverride;
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                        Directory.Delete(tempDir, recursive: true);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        [Test]
+        public void BuildPipeline_SetGroupingOptions_CachesStaticOptionsAndResetsOnNull()
+        {
+            VFSGroupingOptions original = VFSBuildPipeline.GetGroupingOptions();
+            try
+            {
+                Assert.IsNotNull(original);
+                Assert.AreEqual(2UL * 1024UL * 1024UL, original.LargeSharedAssetThresholdBytes);
+                Assert.AreEqual(512UL * 1024UL, original.TinyLeafBucketThresholdBytes);
+                Assert.AreEqual(8, original.TinyLeafBucketCount);
+
+                var custom = new VFSGroupingOptions
+                {
+                    LargeSharedAssetThresholdBytes = 4UL * 1024UL * 1024UL,
+                    TinyLeafBucketThresholdBytes = 256UL * 1024UL,
+                    TinyLeafBucketCount = 4
+                };
+                VFSBuildPipeline.SetGroupingOptions(custom);
+                Assert.AreSame(custom, VFSBuildPipeline.GetGroupingOptions(), "SetGroupingOptions 应更新静态缓存对象。");
+
+                VFSBuildPipeline.SetGroupingOptions(null);
+                VFSGroupingOptions reset = VFSBuildPipeline.GetGroupingOptions();
+                Assert.IsNotNull(reset);
+                Assert.AreEqual(2UL * 1024UL * 1024UL, reset.LargeSharedAssetThresholdBytes);
+                Assert.AreEqual(512UL * 1024UL, reset.TinyLeafBucketThresholdBytes);
+                Assert.AreEqual(8, reset.TinyLeafBucketCount);
+            }
+            finally
+            {
+                VFSBuildPipeline.SetGroupingOptions(original);
+            }
+        }
+
+        [Test]
+        public void DiskStore_IsAnyAssetPathRelevant_FiltersUnrelatedPaths()
+        {
+            VFSTreeNode root = VFSDiskStore.Root;
+            Assert.IsNotNull(root);
+
+            Assert.IsFalse(
+                VFSDiskStore.IsAnyAssetPathRelevant(new[] { "Assets/__Unrelated_NoSuchFolder__/RandomScript.cs" }),
+                "完全不在 VFS 树及引用目录下的资产变更应被直接过滤跳过。");
+
+            VFSTreeNode trackedLeaf = FindFirstNode(root, n => n.IsLeafAsset && !string.IsNullOrEmpty(n.UnityAssetPath));
+            if (trackedLeaf != null)
+            {
+                Assert.IsTrue(
+                    VFSDiskStore.IsAnyAssetPathRelevant(new[] { trackedLeaf.UnityAssetPath }),
+                    "已登记在 VFS 树中的资产路径变更必须触发同步。");
+            }
+
+            VFSTreeNode refFolder = FindFirstNode(root, n => n.NodeType == VFSNodeType.ReferenceFolder && !string.IsNullOrEmpty(n.UnityAssetPath));
+            if (refFolder != null)
+            {
+                string childProbe = refFolder.UnityAssetPath.TrimEnd('/') + "/__NewChildProbe__.prefab";
+                Assert.IsTrue(
+                    VFSDiskStore.IsAnyAssetPathRelevant(new[] { childProbe }),
+                    "ReferenceFolder 物理目录下的新增/变更资产必须触发同步。");
+
+                int lastSlash = refFolder.UnityAssetPath.LastIndexOf('/');
+                if (lastSlash > 0)
+                {
+                    string ancestorDir = refFolder.UnityAssetPath.Substring(0, lastSlash);
+                    Assert.IsTrue(
+                        VFSDiskStore.IsAnyAssetPathRelevant(new[] { ancestorDir }),
+                        "ReferenceFolder 的祖先目录移动/改名必须触发同步。");
+                }
+            }
+        }
+
+        private static VFSTreeNode FindFirstNode(VFSTreeNode node, Func<VFSTreeNode, bool> predicate)
+        {
+            if (node == null)
+                return null;
+            if (predicate(node))
+                return node;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                VFSTreeNode found = FindFirstNode(node.Children[i], predicate);
+                if (found != null)
+                    return found;
+            }
+            return null;
+        }
+
+        [Test]
+        public void AssetReference_EqualsAndHashCode_DistinguishAssetSceneAndRawKinds()
+        {
+            const string sharedGuid = "abcdef0123456789abcdef0123456789";
+
+            var baseAssetRef = new VFSAssetReference(sharedGuid);
+            var typedAssetRef = new VFSAssetReference<UnityEngine.TextAsset>(sharedGuid);
+            var rawRef = new VFSRawReference(sharedGuid);
+            var sceneRef = new VFSSceneReference(sharedGuid);
+
+            Assert.IsTrue(baseAssetRef.Equals(typedAssetRef), "同 GUID 的非泛型与泛型普通资产引用应相等。");
+            Assert.AreEqual(baseAssetRef.GetHashCode(), typedAssetRef.GetHashCode());
+
+            Assert.IsFalse(typedAssetRef.Equals(rawRef), "同 GUID 的 Asset 引用与 Raw 引用不应判定为相等。");
+            Assert.IsFalse(typedAssetRef.Equals(sceneRef), "同 GUID 的 Asset 引用与 Scene 引用不应判定为相等。");
+            Assert.IsFalse(rawRef.Equals(sceneRef), "同 GUID 的 Raw 引用与 Scene 引用不应判定为相等。");
+
+            var set = new HashSet<VFSAssetReference> { typedAssetRef, rawRef, sceneRef, baseAssetRef };
+            Assert.AreEqual(3, set.Count, "混合放入 HashSet 时应同时保留 Asset、Raw、Scene 三种不同引用，且去重同种类重复项。");
+        }
+
+        [Test]
+        public void EditorPaths_MapsBuildTargetToExplicitPlatformDirectory()
+        {
+            Assert.AreEqual(VFSPlatform.Windows, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.StandaloneWindows64));
+            Assert.AreEqual(VFSPlatform.Android, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.Android));
+            Assert.AreEqual(VFSPlatform.iOS, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.iOS));
+            Assert.AreEqual(VFSPlatform.WebGL, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.WebGL));
+            Assert.AreEqual(VFSPlatform.macOS, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.StandaloneOSX));
+            Assert.AreEqual(VFSPlatform.Linux, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.StandaloneLinux64));
+
+            string prevOverride = VFSEditorPaths.TestBuildOutputDirectoryOverride;
+            VFSEditorPaths.TestBuildOutputDirectoryOverride = null;
+            try
+            {
+                string androidOut = VFSEditorPaths.GetBuildOutputDirectory(VFSPlatform.Android, "2.3.4").Replace('\\', '/');
+                string androidCache = VFSEditorPaths.GetBuildBundleCacheDirectory(VFSPlatform.Android).Replace('\\', '/');
+                Assert.IsTrue(androidOut.EndsWith("/VFSBuild/Android/2.3.4", StringComparison.OrdinalIgnoreCase), androidOut);
+                Assert.IsTrue(androidCache.EndsWith("/VFSBuild/_BundleCache/Android", StringComparison.OrdinalIgnoreCase), androidCache);
+            }
+            finally
+            {
+                VFSEditorPaths.TestBuildOutputDirectoryOverride = prevOverride;
+            }
         }
     }
 }

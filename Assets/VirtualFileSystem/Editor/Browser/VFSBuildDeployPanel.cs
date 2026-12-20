@@ -211,7 +211,7 @@ namespace Nova.VFS.Editor
 
             bool appVersionValid = VFSVersion.TryParse(PlayerSettings.bundleVersion, out _);
             EditorGUILayout.LabelField(
-                $"输出仓库: {VFSEditorPaths.BuildOutputDirectory}",
+                $"输出仓库: {VFSEditorPaths.GetBuildOutputDirectory(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion)}",
                 EditorStyles.miniLabel);
 
             EditorGUILayout.Space(2f);
@@ -220,7 +220,8 @@ namespace Nova.VFS.Editor
             string trimmedVer = (customResVersionInput ?? string.Empty).Trim();
             bool hasInput = !string.IsNullOrEmpty(trimmedVer);
             bool validFormat = hasInput && VFSVersion.TryParse(trimmedVer, out _);
-            bool alreadyExists = appVersionValid && validFormat && File.Exists(VFSEditorPaths.GetBuildManifestBinaryPath(trimmedVer));
+            bool alreadyExists = appVersionValid && validFormat &&
+                File.Exists(VFSEditorPaths.GetBuildManifestBinaryPath(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion, trimmedVer));
 
             bool canBuild = appVersionValid && validFormat && !alreadyExists;
             if (!appVersionValid)
@@ -297,7 +298,7 @@ namespace Nova.VFS.Editor
             if (GUILayout.Button("刷新", EditorStyles.miniButton, GUILayout.Width(46f)))
                 DeferAction(RefreshHistory);
             if (GUILayout.Button("构建目录", EditorStyles.miniButton, GUILayout.Width(64f)))
-                DeferAction(() => OpenFolderSafely(VFSEditorPaths.BuildPlatformRootDirectory));
+                DeferAction(() => OpenFolderSafely(VFSEditorPaths.GetBuildPlatformRootDirectory(VFSPaths.CurrentPlatform)));
             EditorGUILayout.EndHorizontal();
 
             Rect boxRect = GUILayoutUtility.GetRect(
@@ -718,7 +719,7 @@ namespace Nova.VFS.Editor
         {
             if (!EditorUtility.DisplayDialog(
                 "VFS 构建确认",
-                $"即将构建：\n• 应用版本 AppVersion：{VFSEditorPaths.CurrentAppVersion}\n• 资源版本 ResVersion：{versionToBuild}\n• 输出仓库：{VFSEditorPaths.BuildOutputDirectory}\n\n是否继续？",
+                $"即将构建：\n• 应用版本 AppVersion：{VFSEditorPaths.CurrentAppVersion}\n• 资源版本 ResVersion：{versionToBuild}\n• 输出仓库：{VFSEditorPaths.GetBuildOutputDirectory(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion)}\n\n是否继续？",
                 "开始构建",
                 "取消"))
             {
@@ -746,9 +747,11 @@ namespace Nova.VFS.Editor
         private void HandleDeleteVersion(string appVersion, string resVersion)
         {
             OrphanCleanupResult orphanPreview = VFSDeploymentUtility.PreviewDeleteVersionOrphans(appVersion, resVersion);
-            string orphanDetail = orphanPreview.DeletedPackageCount > 0
-                ? $"将同时删除 {orphanPreview.DeletedPackageCount} 个不再被其他版本引用的孤儿 .pkg（释放 {VFSUtility.FormatBytes(orphanPreview.FreedBytes)}）。"
-                : "其他历史版本仍共用全部资源包，本次仅删除该版本清单。";
+            string orphanDetail = orphanPreview.SkippedDueToUnreadableManifests
+                ? $"警告：检测到其他历史版本清单不可读，本次仅删除该版本清单，将跳过孤儿 .pkg 回收以防误删。\n({orphanPreview.Warning})"
+                : orphanPreview.DeletedPackageCount > 0
+                    ? $"将同时删除 {orphanPreview.DeletedPackageCount} 个不再被其他版本引用的孤儿 .pkg（释放 {VFSUtility.FormatBytes(orphanPreview.FreedBytes)}）。"
+                    : "其他历史版本仍共用全部资源包，本次仅删除该版本清单。";
 
             if (!EditorUtility.DisplayDialog(
                 "删除版本",
@@ -761,7 +764,10 @@ namespace Nova.VFS.Editor
 
             if (VFSDeploymentUtility.DeleteBuiltVersion(appVersion, resVersion, out OrphanCleanupResult cleaned))
             {
-                Debug.Log($"[VFS] 已删除版本 {appVersion}/{resVersion}，同步清理孤儿 .pkg {cleaned.DeletedPackageCount} 个（释放 {VFSUtility.FormatBytes(cleaned.FreedBytes)}）。");
+                if (cleaned.SkippedDueToUnreadableManifests)
+                    Debug.LogWarning($"[VFS] 已删除版本 {appVersion}/{resVersion}，但因存在不可读历史清单已跳过孤儿 .pkg 回收: {cleaned.Warning}");
+                else
+                    Debug.Log($"[VFS] 已删除版本 {appVersion}/{resVersion}，同步清理孤儿 .pkg {cleaned.DeletedPackageCount} 个（释放 {VFSUtility.FormatBytes(cleaned.FreedBytes)}）。");
                 RefreshHistory();
             }
         }

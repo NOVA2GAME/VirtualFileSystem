@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using Cysharp.Threading.Tasks;
+using UnityEngine;
 using UnityEngine.SceneManagement;
 
 namespace Nova.VFS
@@ -14,6 +15,8 @@ namespace Nova.VFS
         private readonly IFileStorage storage;
         private VFSDownloadManager downloadManager;
         private VFSResourceManager resourceManager;
+        private CancellationTokenSource idleUnloadLoopCts;
+        private bool isShutdown;
 
         public string BackendName => "RuntimeBundle";
         public VFSManifest Manifest { get; private set; }
@@ -25,8 +28,11 @@ namespace Nova.VFS
             get => resourceManager != null ? resourceManager.IdleUnloadDelaySeconds : 0f;
             set
             {
+                float prev = resourceManager != null ? resourceManager.IdleUnloadDelaySeconds : 0f;
+                float clamped = Math.Max(0f, value);
                 if (resourceManager != null)
-                    resourceManager.IdleUnloadDelaySeconds = value;
+                    resourceManager.IdleUnloadDelaySeconds = clamped;
+                SyncIdleUnloadAutoLoop(clamped, restartIfRunning: clamped > 0f && clamped < prev);
             }
         }
 
@@ -50,10 +56,8 @@ namespace Nova.VFS
             IRemoteFileSource runtimeRemote = runtimeDownloadMode == VFSPlayMode.Online ? options.RemoteFileSource : null;
 
             downloadManager = new VFSDownloadManager(storage, runtimeRemote, runtimeDownloadMode, options.MaxConcurrentDownloads);
-            resourceManager = new VFSResourceManager(Manifest, storage, downloadManager)
-            {
-                IdleUnloadDelaySeconds = Math.Max(0f, options.IdleUnloadDelaySeconds)
-            };
+            resourceManager = new VFSResourceManager(Manifest, storage, downloadManager);
+            IdleUnloadDelaySeconds = options.IdleUnloadDelaySeconds;
 
             // vfs_monoscripts 体积很小，默认预加载
             await resourceManager.LoadMonoScriptsResidentAsync(ct);
@@ -163,11 +167,79 @@ namespace Nova.VFS
 
         public void Shutdown()
         {
+            isShutdown = true;
+            StopIdleUnloadAutoLoop();
             downloadManager?.Shutdown();
             resourceManager?.Shutdown();
+            storage?.FlushVerifiedCache();
             downloadManager = null;
             resourceManager = null;
             Manifest = null;
+        }
+
+        private void SyncIdleUnloadAutoLoop(float delaySeconds, bool restartIfRunning = false)
+        {
+            if (isShutdown || resourceManager == null || delaySeconds <= 0f)
+            {
+                StopIdleUnloadAutoLoop();
+                return;
+            }
+
+            if (idleUnloadLoopCts != null)
+            {
+                if (!restartIfRunning)
+                    return;
+                StopIdleUnloadAutoLoop();
+            }
+
+            idleUnloadLoopCts = new CancellationTokenSource();
+            RunIdleUnloadAutoLoopAsync(idleUnloadLoopCts.Token).Forget();
+        }
+
+        private void StopIdleUnloadAutoLoop()
+        {
+            CancellationTokenSource cts = idleUnloadLoopCts;
+            idleUnloadLoopCts = null;
+            if (cts == null)
+                return;
+
+            try
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        }
+
+        private async UniTaskVoid RunIdleUnloadAutoLoopAsync(CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested && !isShutdown && resourceManager != null)
+                {
+                    float delay = resourceManager.IdleUnloadDelaySeconds;
+                    if (delay <= 0f)
+                        return;
+
+                    // 自适应轮询间隔（下限 0.1s、上限 5.0s）：小延迟及时回收，常规延迟低频巡检
+                    float intervalSeconds = Math.Min(5.0f, Math.Max(0.1f, delay * 0.25f));
+                    await UniTask.Delay(TimeSpan.FromSeconds(intervalSeconds), ignoreTimeScale: true, cancellationToken: ct);
+
+                    if (ct.IsCancellationRequested || isShutdown || resourceManager == null)
+                        return;
+
+                    resourceManager.TickIdleUnload(Time.realtimeSinceStartup);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
     }
 }

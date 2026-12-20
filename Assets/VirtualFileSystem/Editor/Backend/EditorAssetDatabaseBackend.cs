@@ -195,8 +195,16 @@ namespace Nova.VFS.Editor
                 cancelCallback: () =>
                 {
                     cancelRequested = true;
-                    if (op != null && parameters.loadSceneMode == LoadSceneMode.Additive)
+                    if (op != null && !op.allowSceneActivation)
+                    {
+                        if (parameters.loadSceneMode == LoadSceneMode.Single)
+                        {
+                            Debug.LogWarning(
+                                $"[VFS] Editor 场景 '{assetInfo.UnityAssetPath}' 已进入 Unity Single 异步加载阶段（不可中止），" +
+                                "为避免卡死异步场景队列已放行激活。");
+                        }
                         op.allowSceneActivation = true;
+                    }
                 },
                 progressCallback: () => progress,
                 allowSceneActivationCallback: value =>
@@ -434,7 +442,7 @@ namespace Nova.VFS.Editor
                 op.allowSceneActivation = getAllowActivation();
                 while (!op.isDone)
                 {
-                    if (isCancelRequested() && parameters.loadSceneMode == LoadSceneMode.Additive && !op.allowSceneActivation)
+                    if (isCancelRequested() && !op.allowSceneActivation)
                         op.allowSceneActivation = true;
                     else if (!isCancelRequested() && op.allowSceneActivation != getAllowActivation())
                         op.allowSceneActivation = getAllowActivation();

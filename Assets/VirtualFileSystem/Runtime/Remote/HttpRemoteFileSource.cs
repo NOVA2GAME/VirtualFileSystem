@@ -18,6 +18,63 @@ namespace Nova.VFS
         {
         }
 
+        /// <summary>
+        /// 带硬字节上限的 Range 分块下载处理器：
+        /// 当远端忽略 Range 头直接返回 HTTP 200 完整大文件时，在收到响应头或首个越界分片时立即中止传输，
+        /// 将单次 Range 探测的内存占用严格封顶在期望分块长度以内，避免大包 OOM。
+        /// </summary>
+        private sealed class BoundedRangeDownloadHandler : DownloadHandlerScript
+        {
+            private readonly ulong maxAllowedBytes;
+            private readonly MemoryStream buffer;
+
+            public bool ExceededLimit { get; private set; }
+
+            public BoundedRangeDownloadHandler(ulong maxAllowedBytes)
+                : base(new byte[64 * 1024])
+            {
+                this.maxAllowedBytes = maxAllowedBytes;
+                int initialCap = (int)Math.Min(maxAllowedBytes, 64UL * 1024UL);
+                buffer = new MemoryStream(Math.Max(0, initialCap));
+            }
+
+            protected override void ReceiveContentLengthHeader(ulong contentLength)
+            {
+                if (contentLength > maxAllowedBytes)
+                    ExceededLimit = true;
+            }
+
+            protected override bool ReceiveData(byte[] data, int dataLength)
+            {
+                if (ExceededLimit)
+                    return false;
+
+                if (data == null || dataLength <= 0)
+                    return true;
+
+                ulong nextLen = (ulong)buffer.Length + (ulong)dataLength;
+                if (nextLen > maxAllowedBytes)
+                {
+                    ExceededLimit = true;
+                    return false;
+                }
+
+                buffer.Write(data, 0, dataLength);
+                return true;
+            }
+
+            protected override byte[] GetData()
+            {
+                return buffer.ToArray();
+            }
+
+            public new void Dispose()
+            {
+                buffer.Dispose();
+                base.Dispose();
+            }
+        }
+
         private readonly SemaphoreSlim concurrencyGate;
         private readonly int chunkSizeBytes;
         private readonly int maxRetries;
@@ -274,11 +331,52 @@ namespace Nova.VFS
                 {
                     using (UnityWebRequest request = CreateRangeRequest(url, firstByte, lastByte))
                     {
-                        await request.SendWebRequest().WithCancellation(ct);
-                        if (request.result != UnityWebRequest.Result.Success)
-                            throw new IOException($"HTTP Range 请求失败 ({request.responseCode}): {url} - {request.error}");
+                        BoundedRangeDownloadHandler boundedHandler = null;
+                        if (request.downloadHandler == null || request.downloadHandler is DownloadHandlerBuffer)
+                        {
+                            request.downloadHandler?.Dispose();
+                            boundedHandler = new BoundedRangeDownloadHandler(expectedChunkLen);
+                            request.downloadHandler = boundedHandler;
+                        }
+
+                        UnityWebRequestAsyncOperation op = request.SendWebRequest();
+                        while (!op.isDone)
+                        {
+                            if (ct.IsCancellationRequested)
+                            {
+                                request.Abort();
+                                ct.ThrowIfCancellationRequested();
+                            }
+
+                            long inFlightStatus = request.responseCode;
+                            if ((boundedHandler != null && boundedHandler.ExceededLimit) ||
+                                (inFlightStatus == 200 && totalSize > expectedChunkLen))
+                            {
+                                if (inFlightStatus == 200 || (boundedHandler != null && boundedHandler.ExceededLimit && totalSize > expectedChunkLen))
+                                {
+                                    rangeSupportState = -1;
+                                    request.Abort();
+                                    throw new RangeNotSupportedFallbackException();
+                                }
+                            }
+
+                            await UniTask.Yield(PlayerLoopTiming.Update);
+                        }
 
                         long statusCode = request.responseCode;
+                        if (boundedHandler != null && boundedHandler.ExceededLimit)
+                        {
+                            if (statusCode == 200 || (statusCode == 0 && totalSize > expectedChunkLen))
+                            {
+                                rangeSupportState = -1;
+                                throw new RangeNotSupportedFallbackException();
+                            }
+                            throw new IOException($"HTTP Range 响应长度超出分块上限（期望 {expectedChunkLen}）: {url}");
+                        }
+
+                        if (request.result != UnityWebRequest.Result.Success)
+                            throw new IOException($"HTTP Range 请求失败 ({statusCode}): {url} - {request.error}");
+
                         byte[] data = request.downloadHandler.data ?? Array.Empty<byte>();
 
                         if (statusCode == 206)

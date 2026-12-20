@@ -28,6 +28,9 @@ namespace Nova.VFS
         private bool isPaused;
         private UniTaskCompletionSource resumeSignal;
         private float startRealtime;
+        private float pausedStartRealtime;
+        private float totalPausedSeconds;
+        private float finishRealtime;
 
         public VFSStatus Status { get; private set; } = VFSStatus.None;
         public string Error { get; private set; }
@@ -44,7 +47,8 @@ namespace Nova.VFS
             {
                 if (!started || isPaused || DownloadedBytes == 0)
                     return 0d;
-                float elapsed = Time.realtimeSinceStartup - startRealtime;
+                float endTime = IsDone && finishRealtime > 0f ? finishRealtime : Time.realtimeSinceStartup;
+                float elapsed = (endTime - startRealtime) - totalPausedSeconds;
                 return elapsed > 0.05f ? DownloadedBytes / (double)elapsed : 0d;
             }
         }
@@ -100,6 +104,9 @@ namespace Nova.VFS
             started = true;
             Status = VFSStatus.Loading;
             startRealtime = Time.realtimeSinceStartup;
+            totalPausedSeconds = 0f;
+            finishRealtime = 0f;
+            pausedStartRealtime = isPaused ? startRealtime : 0f;
             RunAsync().Forget();
         }
 
@@ -113,6 +120,8 @@ namespace Nova.VFS
                 return;
 
             isPaused = true;
+            if (started)
+                pausedStartRealtime = Time.realtimeSinceStartup;
             resumeSignal = new UniTaskCompletionSource();
 
             CancellationTokenSource[] snapshot = activeAttemptCts.ToArray();
@@ -133,6 +142,12 @@ namespace Nova.VFS
         {
             if (IsDone || !isPaused)
                 return;
+
+            if (started && pausedStartRealtime > 0f)
+            {
+                totalPausedSeconds += Math.Max(0f, Time.realtimeSinceStartup - pausedStartRealtime);
+                pausedStartRealtime = 0f;
+            }
 
             isPaused = false;
             UniTaskCompletionSource signal = resumeSignal;
@@ -183,31 +198,50 @@ namespace Nova.VFS
 
         private async UniTaskVoid RunAsync()
         {
-            try
+            if (targetPackages.Count == 0)
             {
-                if (targetPackages.Count == 0)
-                {
-                    Finish(VFSStatus.Succeed, null);
-                    return;
-                }
-
-                int workerCount = Math.Min(maxBatchConcurrency, targetPackages.Count);
-                var workers = new List<UniTask>(workerCount);
-                for (int w = 0; w < workerCount; w++)
-                    workers.Add(WorkerLoopAsync());
-
-                await UniTask.WhenAll(workers);
                 Finish(VFSStatus.Succeed, null);
+                return;
             }
-            catch (OperationCanceledException)
+
+            Exception firstError = null;
+            bool anyCanceled = false;
+
+            async UniTask RunTrackedWorkerAsync()
             {
+                try
+                {
+                    await WorkerLoopAsync();
+                }
+                catch (OperationCanceledException)
+                {
+                    anyCanceled = true;
+                }
+                catch (Exception ex)
+                {
+                    if (firstError == null)
+                        firstError = ex;
+                    if (!cancelCts.IsCancellationRequested)
+                        cancelCts.Cancel();
+                    if (isPaused)
+                        Resume();
+                }
+            }
+
+            int workerCount = Math.Min(maxBatchConcurrency, targetPackages.Count);
+            var workers = new List<UniTask>(workerCount);
+            for (int w = 0; w < workerCount; w++)
+                workers.Add(RunTrackedWorkerAsync());
+
+            // 必须等待全部并发 Worker 收尾退出后再统一 Finish 与 Dispose(cancelCts)，避免任一 Worker 失败提前释放 CTS 引发竞态异常
+            await UniTask.WhenAll(workers);
+
+            if (firstError != null)
+                Finish(VFSStatus.Failed, firstError.Message);
+            else if (anyCanceled || cancelCts.IsCancellationRequested)
                 Finish(VFSStatus.Canceled, "批量下载已取消。");
-            }
-            catch (Exception ex)
-            {
-                Cancel();
-                Finish(VFSStatus.Failed, ex.Message);
-            }
+            else
+                Finish(VFSStatus.Succeed, null);
         }
 
         private async UniTask WorkerLoopAsync()
@@ -291,6 +325,14 @@ namespace Nova.VFS
         {
             if (IsDone)
                 return;
+
+            float now = Time.realtimeSinceStartup;
+            if (isPaused && started && pausedStartRealtime > 0f)
+            {
+                totalPausedSeconds += Math.Max(0f, now - pausedStartRealtime);
+                pausedStartRealtime = 0f;
+            }
+            finishRealtime = now;
 
             Status = finalStatus;
             Error = error;

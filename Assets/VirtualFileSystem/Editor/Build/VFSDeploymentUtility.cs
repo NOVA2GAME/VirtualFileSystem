@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Xml;
 using UnityEditor;
 using UnityEngine;
 
@@ -105,11 +107,24 @@ namespace Nova.VFS.Editor
     {
         public int DeletedPackageCount { get; }
         public ulong FreedBytes { get; }
+        public bool SkippedDueToUnreadableManifests { get; }
+        public string Warning { get; }
 
         public OrphanCleanupResult(int deletedPackageCount, ulong freedBytes)
+            : this(deletedPackageCount, freedBytes, skippedDueToUnreadableManifests: false, warning: string.Empty)
+        {
+        }
+
+        public OrphanCleanupResult(
+            int deletedPackageCount,
+            ulong freedBytes,
+            bool skippedDueToUnreadableManifests,
+            string warning)
         {
             DeletedPackageCount = deletedPackageCount;
             FreedBytes = freedBytes;
+            SkippedDueToUnreadableManifests = skippedDueToUnreadableManifests;
+            Warning = warning ?? string.Empty;
         }
     }
 
@@ -167,11 +182,11 @@ namespace Nova.VFS.Editor
 
         public static string GetLatestBuiltVersion(string appVersion)
         {
-            string verFile = VFSEditorPaths.GetBuildLatestVersionFilePath(appVersion);
+            string verFile = VFSEditorPaths.GetBuildLatestVersionFilePath(VFSPaths.CurrentPlatform, appVersion);
             if (File.Exists(verFile))
             {
                 string text = File.ReadAllText(verFile, Encoding.UTF8).Trim();
-                if (!string.IsNullOrEmpty(text) && File.Exists(VFSEditorPaths.GetBuildManifestBinaryPath(appVersion, text)))
+                if (!string.IsNullOrEmpty(text) && File.Exists(VFSEditorPaths.GetBuildManifestBinaryPath(VFSPaths.CurrentPlatform, appVersion, text)))
                     return text;
             }
 
@@ -185,7 +200,7 @@ namespace Nova.VFS.Editor
         public static List<VFSBuiltVersionInfo> ListBuiltVersions(string appVersion)
         {
             var list = new List<VFSBuiltVersionInfo>();
-            CollectBuiltVersionsInAppDirectory(VFSEditorPaths.GetBuildOutputDirectory(appVersion), list);
+            CollectBuiltVersionsInAppDirectory(VFSEditorPaths.GetBuildOutputDirectory(VFSPaths.CurrentPlatform, appVersion), list);
             SortBuiltVersions(list);
             return list;
         }
@@ -199,7 +214,7 @@ namespace Nova.VFS.Editor
                 return ListBuiltVersions();
 
             var list = new List<VFSBuiltVersionInfo>();
-            string platformRoot = VFSEditorPaths.BuildPlatformRootDirectory;
+            string platformRoot = VFSEditorPaths.GetBuildPlatformRootDirectory(VFSPaths.CurrentPlatform);
             if (!Directory.Exists(platformRoot))
                 return list;
 
@@ -239,10 +254,12 @@ namespace Nova.VFS.Editor
                 try
                 {
                     VFSManifest manifest = VFSManifest.FromBinary(File.ReadAllBytes(binPath));
+                    string xmlReportPath = Path.Combine(dir, VFSPaths.ManifestXmlReportFileName);
+                    long buildTimestampUtc = ResolveBuiltTimestampUtc(xmlReportPath, binPath);
                     target.Add(new VFSBuiltVersionInfo(
                         manifest.Version,
                         manifest.AppVersion,
-                        manifest.BuildTimestampUtc,
+                        buildTimestampUtc,
                         manifest.Packages.Count,
                         manifest.Assets.Count,
                         manifest.ComputeTotalPackageSize(),
@@ -256,6 +273,53 @@ namespace Nova.VFS.Editor
                     Debug.LogWarning($"[VFS] 跳过无法解析的历史清单 '{binPath}': {ex.Message}");
                 }
             }
+        }
+
+        private static long ResolveBuiltTimestampUtc(string xmlReportPath, string binPath)
+        {
+            // 优先从可读 XML 报告头部的 BuildTime="yyyyMMdd-HHmmss" 解析；缺失或解析失败直接兜底取 .bin 文件修改时间
+            if (!string.IsNullOrEmpty(xmlReportPath) && File.Exists(xmlReportPath))
+            {
+                try
+                {
+                    using (var sr = new StreamReader(xmlReportPath, Encoding.UTF8))
+                    using (var reader = XmlReader.Create(sr))
+                    {
+                        while (reader.Read())
+                        {
+                            if (reader.NodeType != XmlNodeType.Element)
+                                continue;
+
+                            string buildTimeText = reader.GetAttribute("BuildTime");
+                            if (!string.IsNullOrEmpty(buildTimeText) &&
+                                DateTime.TryParseExact(
+                                    buildTimeText.Trim(),
+                                    "yyyyMMdd-HHmmss",
+                                    CultureInfo.InvariantCulture,
+                                    DateTimeStyles.AssumeLocal,
+                                    out DateTime localDt))
+                            {
+                                return new DateTimeOffset(localDt).ToUnixTimeSeconds();
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            try
+            {
+                if (!string.IsNullOrEmpty(binPath) && File.Exists(binPath))
+                    return new DateTimeOffset(File.GetLastWriteTimeUtc(binPath), TimeSpan.Zero).ToUnixTimeSeconds();
+            }
+            catch
+            {
+            }
+
+            return 0L;
         }
 
         private static void SortBuiltVersions(List<VFSBuiltVersionInfo> list)
@@ -283,8 +347,8 @@ namespace Nova.VFS.Editor
                 return false;
 
             string ver = resVersion.Trim();
-            string binPath = VFSEditorPaths.GetBuildManifestBinaryPath(appVersion, ver);
-            string hashPath = VFSEditorPaths.GetBuildManifestHashPath(appVersion, ver);
+            string binPath = VFSEditorPaths.GetBuildManifestBinaryPath(VFSPaths.CurrentPlatform, appVersion, ver);
+            string hashPath = VFSEditorPaths.GetBuildManifestHashPath(VFSPaths.CurrentPlatform, appVersion, ver);
             if (!File.Exists(binPath) || !File.Exists(hashPath))
                 return false;
 
@@ -468,7 +532,7 @@ namespace Nova.VFS.Editor
                 throw new ArgumentException("导出路径不能为空。", nameof(destinationPath));
 
             string targetApp = string.IsNullOrWhiteSpace(appVersion) ? VFSEditorPaths.CurrentAppVersion : appVersion.Trim();
-            string baselinePath = VFSEditorPaths.GetBuildManifestBinaryPath(targetApp, baselineResVersion.Trim());
+            string baselinePath = VFSEditorPaths.GetBuildManifestBinaryPath(VFSPaths.CurrentPlatform, targetApp, baselineResVersion.Trim());
             if (!File.Exists(baselinePath))
                 throw new FileNotFoundException($"历史基准版本清单不存在: {baselinePath}");
 
@@ -495,7 +559,7 @@ namespace Nova.VFS.Editor
                 return new OrphanCleanupResult(0, 0UL);
 
             string targetApp = string.IsNullOrWhiteSpace(appVersion) ? VFSEditorPaths.CurrentAppVersion : appVersion.Trim();
-            string appOutputDir = VFSEditorPaths.GetBuildOutputDirectory(targetApp);
+            string appOutputDir = VFSEditorPaths.GetBuildOutputDirectory(VFSPaths.CurrentPlatform, targetApp);
             return ScanOrphanPackagesInAppDirectory(appOutputDir, deleteFiles: false, excludeResVersion: resVersion.Trim());
         }
 
@@ -513,14 +577,14 @@ namespace Nova.VFS.Editor
 
             string targetApp = string.IsNullOrWhiteSpace(appVersion) ? VFSEditorPaths.CurrentAppVersion : appVersion.Trim();
             string trimmedVer = resVersion.Trim();
-            string dir = VFSEditorPaths.GetBuildManifestDirectory(targetApp, trimmedVer);
+            string dir = VFSEditorPaths.GetBuildManifestDirectory(VFSPaths.CurrentPlatform, targetApp, trimmedVer);
             if (!Directory.Exists(dir))
                 return false;
 
             Directory.Delete(dir, recursive: true);
 
             List<VFSBuiltVersionInfo> remaining = ListBuiltVersions(targetApp);
-            string verFile = VFSEditorPaths.GetBuildLatestVersionFilePath(targetApp);
+            string verFile = VFSEditorPaths.GetBuildLatestVersionFilePath(VFSPaths.CurrentPlatform, targetApp);
             if (File.Exists(verFile))
             {
                 string currentLatest = File.ReadAllText(verFile, Encoding.UTF8).Trim();
@@ -533,13 +597,17 @@ namespace Nova.VFS.Editor
                 }
             }
 
-            // 自动清理该应用版本下不再被任何剩余历史版本引用的孤儿 .pkg
-            string appOutputDir = VFSEditorPaths.GetBuildOutputDirectory(targetApp);
+            // 自动清理该应用版本下不再被任何剩余历史版本引用的孤儿 .pkg（采用 Fail-Closed 策略：任一剩余清单不可读即中止物理删包）
+            string appOutputDir = VFSEditorPaths.GetBuildOutputDirectory(VFSPaths.CurrentPlatform, targetApp);
             cleanedOrphans = ScanOrphanPackagesInAppDirectory(appOutputDir, deleteFiles: true);
 
-            // 若该应用版本下已无任何历史版本且目录已空，自动回收空应用版本目录（测试重定向目录不删根）
-            if (remaining.Count == 0 && string.IsNullOrEmpty(VFSEditorPaths.TestBuildOutputDirectoryOverride))
+            // 若该应用版本下已无任何历史版本且未出现不可读清单，自动回收空应用版本目录（测试重定向目录不删根）
+            if (remaining.Count == 0 &&
+                !cleanedOrphans.SkippedDueToUnreadableManifests &&
+                string.IsNullOrEmpty(VFSEditorPaths.TestBuildOutputDirectoryOverride))
+            {
                 TryDeleteEmptyAppOutputDirectory(appOutputDir);
+            }
 
             return true;
         }
@@ -576,20 +644,63 @@ namespace Nova.VFS.Editor
             if (!Directory.Exists(packagesDir))
                 return new OrphanCleanupResult(0, 0UL);
 
+            // Fail-Closed 策略：孤儿回收严禁复用容错跳过版的历史列表扫描。
+            // 只要 Manifest/ 下存在任意非待删子目录缺失 vfs_manifest.bin 或读取/解析失败，立刻中止孤儿 .pkg 删除，防止误删其他版本独占或共享包。
             var referencedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var versions = new List<VFSBuiltVersionInfo>();
-            CollectBuiltVersionsInAppDirectory(appOutputDir, versions);
-            for (int i = 0; i < versions.Count; i++)
+            string manifestsRoot = Path.Combine(appOutputDir, VFSPaths.ManifestFolderName);
+            if (Directory.Exists(manifestsRoot))
             {
-                if (!string.IsNullOrEmpty(excludeResVersion) &&
-                    string.Equals(versions[i].ResVersion, excludeResVersion, StringComparison.OrdinalIgnoreCase))
+                string[] dirs;
+                try
                 {
-                    continue;
+                    dirs = Directory.GetDirectories(manifestsRoot);
+                }
+                catch (Exception ex)
+                {
+                    string reason = $"无法枚举历史清单目录 '{manifestsRoot}'，已中止孤儿 .pkg 回收以防误删: {ex.Message}";
+                    LogOrphanScanAborted(reason, deleteFiles);
+                    return new OrphanCleanupResult(0, 0UL, skippedDueToUnreadableManifests: true, warning: reason);
                 }
 
-                VFSManifest manifest = VFSManifest.FromBinary(File.ReadAllBytes(versions[i].ManifestBinaryPath));
-                for (int p = 0; p < manifest.Packages.Count; p++)
-                    referencedFiles.Add(manifest.Packages[p].FileName);
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string dir = dirs[i];
+                    string folderVer = Path.GetFileName(dir);
+                    if (!string.IsNullOrEmpty(excludeResVersion) &&
+                        string.Equals(folderVer, excludeResVersion, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string binPath = Path.Combine(dir, VFSPaths.ManifestBinaryFileName);
+                    if (!File.Exists(binPath))
+                    {
+                        string reason = $"历史版本目录 '{folderVer}' 缺少 {VFSPaths.ManifestBinaryFileName}，已中止孤儿 .pkg 回收以防误删其他版本资源包。";
+                        LogOrphanScanAborted(reason, deleteFiles);
+                        return new OrphanCleanupResult(0, 0UL, skippedDueToUnreadableManifests: true, warning: reason);
+                    }
+
+                    VFSManifest manifest;
+                    try
+                    {
+                        manifest = VFSManifest.FromBinary(File.ReadAllBytes(binPath));
+                    }
+                    catch (Exception ex)
+                    {
+                        string reason = $"无法读取或解析历史清单 '{binPath}'（{ex.Message}），已中止孤儿 .pkg 回收以防误删其他版本资源包。";
+                        LogOrphanScanAborted(reason, deleteFiles);
+                        return new OrphanCleanupResult(0, 0UL, skippedDueToUnreadableManifests: true, warning: reason);
+                    }
+
+                    if (!string.IsNullOrEmpty(excludeResVersion) &&
+                        string.Equals(manifest.Version, excludeResVersion, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    for (int p = 0; p < manifest.Packages.Count; p++)
+                        referencedFiles.Add(manifest.Packages[p].FileName);
+                }
             }
 
             int orphanCount = 0;
@@ -609,6 +720,14 @@ namespace Nova.VFS.Editor
             }
 
             return new OrphanCleanupResult(orphanCount, orphanBytes);
+        }
+
+        private static void LogOrphanScanAborted(string reason, bool deleteFiles)
+        {
+            if (deleteFiles)
+                Debug.LogError($"[VFS] {reason}");
+            else
+                Debug.LogWarning($"[VFS] {reason}");
         }
 
         private static void TryDeleteEmptyAppOutputDirectory(string appOutputDir)
@@ -737,9 +856,9 @@ namespace Nova.VFS.Editor
                 Directory.Delete(targetRoot, recursive: true);
 
             string ver = currentManifest.Version;
-            string srcBin = VFSEditorPaths.GetBuildManifestBinaryPath(appVersion, ver);
-            string srcHash = VFSEditorPaths.GetBuildManifestHashPath(appVersion, ver);
-            string srcXml = VFSEditorPaths.GetBuildManifestXmlReportPath(appVersion, ver);
+            string srcBin = VFSEditorPaths.GetBuildManifestBinaryPath(VFSPaths.CurrentPlatform, appVersion, ver);
+            string srcHash = VFSEditorPaths.GetBuildManifestHashPath(VFSPaths.CurrentPlatform, appVersion, ver);
+            string srcXml = VFSEditorPaths.GetBuildManifestXmlReportPath(VFSPaths.CurrentPlatform, appVersion, ver);
 
             if (!File.Exists(srcBin) || !File.Exists(srcHash))
                 throw new FileNotFoundException($"构建仓库缺少版本 '{appVersion}/{ver}' 的清单文件: {srcBin}");
@@ -764,7 +883,7 @@ namespace Nova.VFS.Editor
             for (int i = 0; i < toExport.Count; i++)
             {
                 VFSPackageInfo pkg = toExport[i];
-                string srcPkg = VFSEditorPaths.GetBuildPackagePath(appVersion, pkg.FileName);
+                string srcPkg = VFSEditorPaths.GetBuildPackagePath(VFSPaths.CurrentPlatform, appVersion, pkg.FileName);
                 if (!File.Exists(srcPkg))
                     throw new FileNotFoundException($"构建仓库缺少资源包: {srcPkg}");
 

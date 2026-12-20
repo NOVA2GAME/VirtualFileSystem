@@ -18,7 +18,7 @@ namespace Nova.VFS
         public const string MonoScriptsPackageName = "vfs_monoscripts";
 
         private static readonly byte[] MagicHeader = { (byte)'V', (byte)'F', (byte)'S', (byte)'M' };
-        private const ushort BinaryFormatVersion = 3;
+        private const ushort BinaryFormatVersion = 1;
 
         private readonly List<VFSPackageInfo> packages = new List<VFSPackageInfo>();
         private readonly List<VFSAssetInfo> assets = new List<VFSAssetInfo>();
@@ -301,7 +301,6 @@ namespace Nova.VFS
                 writer.Write(BinaryFormatVersion);
                 writer.Write(AppVersion ?? string.Empty);
                 writer.Write(Version ?? string.Empty);
-                writer.Write(BuildTimestampUtc);
 
                 writer.Write(packages.Count);
                 for (int i = 0; i < packages.Count; i++)
@@ -357,7 +356,7 @@ namespace Nova.VFS
 
                 string appVersion = reader.ReadString();
                 string version = reader.ReadString();
-                long timestamp = reader.ReadInt64();
+                const long timestamp = 0L;
 
                 int pkgCount = reader.ReadInt32();
                 if (pkgCount < 0)
@@ -414,66 +413,71 @@ namespace Nova.VFS
                 NewLineChars = "\n"
             };
 
-            var sb = new StringBuilder();
-            using (var writer = XmlWriter.Create(sb, settings))
+            using (var ms = new MemoryStream())
             {
-                writer.WriteStartDocument();
-                writer.WriteStartElement("VFSManifestReport");
-                writer.WriteAttributeString("AppVersion", AppVersion);
-                writer.WriteAttributeString("ResVersion", Version);
-                string buildTime = DateTimeOffset.FromUnixTimeSeconds(BuildTimestampUtc)
-                    .ToLocalTime()
-                    .ToString("yyyyMMdd-HHmmss");
-                writer.WriteAttributeString("BuildTime", buildTime);
-                if (!string.IsNullOrWhiteSpace(buildMachineId))
-                    writer.WriteAttributeString("BuildMachineId", buildMachineId.Trim());
-                writer.WriteAttributeString("PackageCount", packages.Count.ToString());
-                writer.WriteAttributeString("AssetCount", assets.Count.ToString());
-                writer.WriteAttributeString("TotalBytes", ComputeTotalPackageSize().ToString());
-                writer.WriteAttributeString("TotalSizeFormatted", VFSUtility.FormatBytes(ComputeTotalPackageSize()));
-
-                writer.WriteStartElement("Packages");
-                for (int i = 0; i < packages.Count; i++)
+                using (var writer = XmlWriter.Create(ms, settings))
                 {
-                    VFSPackageInfo pkg = packages[i];
-                    writer.WriteStartElement("Package");
-                    writer.WriteAttributeString("Name", pkg.PackageName);
-                    writer.WriteAttributeString("Type", pkg.PackageType.ToString());
-                    writer.WriteAttributeString("Hash", pkg.Hash);
-                    writer.WriteAttributeString("Size", pkg.Size.ToString());
-                    writer.WriteAttributeString("SizeFormatted", VFSUtility.FormatBytes(pkg.Size));
-                    if (pkg.IsResident)
-                        writer.WriteAttributeString("Resident", "true");
+                    writer.WriteStartDocument();
+                    writer.WriteStartElement("VFSManifestReport");
+                    writer.WriteAttributeString("AppVersion", AppVersion);
+                    writer.WriteAttributeString("ResVersion", Version);
+                    long effectiveTimestamp = BuildTimestampUtc > 0
+                        ? BuildTimestampUtc
+                        : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    string buildTime = DateTimeOffset.FromUnixTimeSeconds(effectiveTimestamp)
+                        .ToLocalTime()
+                        .ToString("yyyyMMdd-HHmmss");
+                    writer.WriteAttributeString("BuildTime", buildTime);
+                    if (!string.IsNullOrWhiteSpace(buildMachineId))
+                        writer.WriteAttributeString("BuildMachineId", buildMachineId.Trim());
+                    writer.WriteAttributeString("PackageCount", packages.Count.ToString());
+                    writer.WriteAttributeString("AssetCount", assets.Count.ToString());
+                    writer.WriteAttributeString("TotalBytes", ComputeTotalPackageSize().ToString());
+                    writer.WriteAttributeString("TotalSizeFormatted", VFSUtility.FormatBytes(ComputeTotalPackageSize()));
 
-                    for (int d = 0; d < pkg.Dependencies.Length; d++)
+                    writer.WriteStartElement("Packages");
+                    for (int i = 0; i < packages.Count; i++)
                     {
-                        writer.WriteStartElement("Dependency");
-                        writer.WriteAttributeString("Name", pkg.Dependencies[d]);
+                        VFSPackageInfo pkg = packages[i];
+                        writer.WriteStartElement("Package");
+                        writer.WriteAttributeString("Name", pkg.PackageName);
+                        writer.WriteAttributeString("Type", pkg.PackageType.ToString());
+                        writer.WriteAttributeString("Hash", pkg.Hash);
+                        writer.WriteAttributeString("Size", pkg.Size.ToString());
+                        writer.WriteAttributeString("SizeFormatted", VFSUtility.FormatBytes(pkg.Size));
+                        if (pkg.IsResident)
+                            writer.WriteAttributeString("Resident", "true");
+
+                        for (int d = 0; d < pkg.Dependencies.Length; d++)
+                        {
+                            writer.WriteStartElement("Dependency");
+                            writer.WriteAttributeString("Name", pkg.Dependencies[d]);
+                            writer.WriteEndElement();
+                        }
                         writer.WriteEndElement();
                     }
                     writer.WriteEndElement();
-                }
-                writer.WriteEndElement();
 
-                writer.WriteStartElement("Assets");
-                for (int i = 0; i < assets.Count; i++)
-                {
-                    VFSAssetInfo asset = assets[i];
-                    writer.WriteStartElement("Asset");
-                    writer.WriteAttributeString("VfsPath", asset.VfsPath);
-                    writer.WriteAttributeString("Kind", asset.Kind.ToString());
-                    writer.WriteAttributeString("Guid", asset.Guid);
-                    writer.WriteAttributeString("Package", asset.PackageName);
-                    writer.WriteAttributeString("UnityPath", asset.UnityAssetPath);
+                    writer.WriteStartElement("Assets");
+                    for (int i = 0; i < assets.Count; i++)
+                    {
+                        VFSAssetInfo asset = assets[i];
+                        writer.WriteStartElement("Asset");
+                        writer.WriteAttributeString("VfsPath", asset.VfsPath);
+                        writer.WriteAttributeString("Kind", asset.Kind.ToString());
+                        writer.WriteAttributeString("Guid", asset.Guid);
+                        writer.WriteAttributeString("Package", asset.PackageName);
+                        writer.WriteAttributeString("UnityPath", asset.UnityAssetPath);
+                        writer.WriteEndElement();
+                    }
                     writer.WriteEndElement();
+
+                    writer.WriteEndElement();
+                    writer.WriteEndDocument();
                 }
-                writer.WriteEndElement();
 
-                writer.WriteEndElement();
-                writer.WriteEndDocument();
+                return Encoding.UTF8.GetString(ms.ToArray());
             }
-
-            return sb.ToString();
         }
     }
 }

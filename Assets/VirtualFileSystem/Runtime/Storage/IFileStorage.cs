@@ -26,17 +26,43 @@ namespace Nova.VFS
         bool TryReadPersistentManifest(out byte[] bytes, out string hash);
 
         /// <summary>
+        /// 按指定资源版本号直接读取持久化目录中的归档清单（不依赖 version.txt 当前激活指针）。
+        /// </summary>
+        bool TryReadPersistentManifest(string resVersion, out byte[] bytes, out string hash);
+
+        /// <summary>
         /// 异步读取随包清单（预留异步接口以零成本兼容 Android APK / WebGL 的 UnityWebRequest 读取）。
         /// </summary>
         UniTask<VFSManifestReadResult> ReadBuildInManifestAsync(CancellationToken ct = default);
 
         void WritePersistentManifest(string resVersion, byte[] bytes, string hash);
+
+        /// <summary>
+        /// 写入持久化目录归档清单，并按需决定是否原子推进 version.txt 离线激活指针。
+        /// Online 模式仅缓存清单而不覆写 version.txt，避免破坏离线可运行的完整旧版本指针。
+        /// </summary>
+        void WritePersistentManifest(string resVersion, byte[] bytes, string hash, bool updateVersionPointer);
         void DeletePersistentManifest();
 
         /// <summary>
         /// 按“持久化目录优先 -> 随包目录兜底”查找文件大小匹配的本地包路径。
         /// </summary>
         bool TryResolveLocalPackage(VFSPackageInfo package, out string filePath, out bool isPersistent);
+
+        /// <summary>
+        /// 快速检查本地包是否已通过内容校验（随包副本默认信任；持久化副本须匹配大小与修改时间并命中本地校验缓存）。
+        /// </summary>
+        bool IsLocalPackageVerifiedFast(VFSPackageInfo package, out string filePath, out bool isPersistent);
+
+        /// <summary>
+        /// 使指定持久化包的校验缓存失效，并按需删除已确认损坏的持久化副本。
+        /// </summary>
+        void InvalidateVerifiedPackage(VFSPackageInfo package, bool deleteCorruptedPersistentFile = false);
+
+        /// <summary>
+        /// 将内存中的已校验包缓存索引原子刷新到磁盘。
+        /// </summary>
+        void FlushVerifiedCache();
 
         /// <summary>
         /// 检查清单内所有资源包是否都已在本地（持久化或随包）齐全且大小匹配。

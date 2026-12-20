@@ -13,6 +13,8 @@ namespace Nova.VFS
         [SerializeField] private string guid;
         [SerializeField] private string subAssetName;
 
+        protected virtual VFSAssetKind ReferenceKind => VFSAssetKind.Asset;
+
         public string Guid => guid ?? string.Empty;
         public string SubAssetName => subAssetName ?? string.Empty;
         public bool HasSubAsset => !string.IsNullOrEmpty(subAssetName);
@@ -32,7 +34,8 @@ namespace Nova.VFS
         {
             if (ReferenceEquals(other, null))
                 return false;
-            return string.Equals(Guid, other.Guid, StringComparison.OrdinalIgnoreCase) &&
+            return ReferenceKind == other.ReferenceKind &&
+                   string.Equals(Guid, other.Guid, StringComparison.OrdinalIgnoreCase) &&
                    string.Equals(SubAssetName, other.SubAssetName, StringComparison.Ordinal);
         }
 
@@ -42,7 +45,8 @@ namespace Nova.VFS
         {
             unchecked
             {
-                int hash = StringComparer.OrdinalIgnoreCase.GetHashCode(Guid);
+                int hash = (int)ReferenceKind;
+                hash = (hash * 397) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(Guid);
                 hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(SubAssetName);
                 return hash;
             }
@@ -77,6 +81,8 @@ namespace Nova.VFS
     [Serializable]
     public sealed class VFSSceneReference : VFSAssetReference
     {
+        protected override VFSAssetKind ReferenceKind => VFSAssetKind.Scene;
+
         public VFSSceneReference()
         {
         }
@@ -92,6 +98,8 @@ namespace Nova.VFS
     [Serializable]
     public sealed class VFSRawReference : VFSAssetReference
     {
+        protected override VFSAssetKind ReferenceKind => VFSAssetKind.RawFile;
+
         public VFSRawReference()
         {
         }

@@ -48,7 +48,10 @@ namespace Nova.VFS
         /// <summary>加载常驻自定义 Shader 包后是否自动 WarmUp ShaderVariantCollection。</summary>
         public bool WarmUpShaderVariants { get; set; } = true;
 
-        /// <summary>0 引用包空闲自动卸载延迟（秒）；&lt;= 0 表示关闭自动回收，仅由 UnloadUnusedAsync 触发。</summary>
+        /// <summary>
+        /// 0 引用包空闲自动卸载延迟（秒）；大于 0 时框架自动启用内置轮询驱动按期回收，无需业务手动轮询；
+        /// &lt;= 0 表示关闭自动回收，仅由显式 UnloadUnusedAsync 触发。
+        /// </summary>
         public float IdleUnloadDelaySeconds { get; set; }
 
         /// <summary>批量预下载默认并发数。</summary>

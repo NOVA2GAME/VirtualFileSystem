@@ -298,12 +298,14 @@ namespace Nova.VFS.Tests.EditMode
                 Assert.IsNotNull(report.Manifest);
 
                 // 1. version.txt、归档清单二进制、Hash 文件与带可读构建日期的 XML 报告全部落地且哈希一致
-                Assert.IsTrue(File.Exists(VFSEditorPaths.BuildLatestVersionFilePath), "缺少 version.txt");
-                Assert.AreEqual("1.0.0", File.ReadAllText(VFSEditorPaths.BuildLatestVersionFilePath).Trim());
+                string appVer = VFSEditorPaths.CurrentAppVersion;
+                string latestVerPath = VFSEditorPaths.GetBuildLatestVersionFilePath(VFSPlatform.Windows, appVer);
+                Assert.IsTrue(File.Exists(latestVerPath), "缺少 version.txt");
+                Assert.AreEqual("1.0.0", File.ReadAllText(latestVerPath).Trim());
 
-                string binPath = VFSEditorPaths.GetBuildManifestBinaryPath("1.0.0");
-                string hashPath = VFSEditorPaths.GetBuildManifestHashPath("1.0.0");
-                string xmlPath = VFSEditorPaths.GetBuildManifestXmlReportPath("1.0.0");
+                string binPath = VFSEditorPaths.GetBuildManifestBinaryPath(VFSPlatform.Windows, appVer, "1.0.0");
+                string hashPath = VFSEditorPaths.GetBuildManifestHashPath(VFSPlatform.Windows, appVer, "1.0.0");
+                string xmlPath = VFSEditorPaths.GetBuildManifestXmlReportPath(VFSPlatform.Windows, appVer, "1.0.0");
                 Assert.IsTrue(File.Exists(binPath), "缺少 Manifest/1.0.0/vfs_manifest.bin");
                 Assert.IsTrue(File.Exists(hashPath), "缺少 Manifest/1.0.0/vfs_manifest.hash");
                 Assert.IsTrue(File.Exists(xmlPath), "缺少 Manifest/1.0.0/vfs_manifest_report.xml");
@@ -331,7 +333,7 @@ namespace Nova.VFS.Tests.EditMode
                     Assert.IsTrue(pkg.FileName.EndsWith(VFSPaths.PackageFileExtension, StringComparison.OrdinalIgnoreCase),
                         $"包文件未带 .pkg 后缀: {pkg.FileName}");
 
-                    string pkgFullPath = VFSEditorPaths.GetBuildPackagePath(pkg.FileName);
+                    string pkgFullPath = VFSEditorPaths.GetBuildPackagePath(VFSPlatform.Windows, appVer, pkg.FileName);
                     Assert.IsTrue(File.Exists(pkgFullPath), $"构建产物缺失包文件: {pkgFullPath}");
                     Assert.AreEqual(pkg.Size, (ulong)new FileInfo(pkgFullPath).Length, $"包体积不匹配: {pkg.FileName}");
                     Assert.AreEqual(pkg.Hash, VFSUtility.ComputeFileMd5Hex(pkgFullPath), $"包 MD5 不匹配: {pkg.FileName}");
@@ -485,7 +487,7 @@ namespace Nova.VFS.Tests.EditMode
                 }
 
                 // 4. 删除旧版本自动联动清理孤儿 .pkg（且只读预估接口不删盘；不影响留存版本 r2 所需的全部包）
-                string orphanPkg = Path.Combine(VFSEditorPaths.BuildPackagesDirectory, "orphan_deadbeefdeadbeefdeadbeefdeadbeef.pkg");
+                string orphanPkg = Path.Combine(VFSEditorPaths.GetBuildPackagesDirectory(VFSPlatform.Windows, appVer), "orphan_deadbeefdeadbeefdeadbeefdeadbeef.pkg");
                 File.WriteAllBytes(orphanPkg, new byte[1024]);
 
                 OrphanCleanupResult orphanPreview = VFSDeploymentUtility.PreviewDeleteVersionOrphans(appVer, "r1");
@@ -499,7 +501,7 @@ namespace Nova.VFS.Tests.EditMode
                 Assert.IsFalse(File.Exists(orphanPkg), "删除版本时应自动同步清理孤儿 .pkg。");
                 Assert.AreEqual(1, VFSDeploymentUtility.ListBuiltVersions().Count);
                 foreach (VFSPackageInfo pkg in b2.Manifest.Packages)
-                    Assert.IsTrue(File.Exists(VFSEditorPaths.GetBuildPackagePath(pkg.FileName)));
+                    Assert.IsTrue(File.Exists(VFSEditorPaths.GetBuildPackagePath(VFSPlatform.Windows, appVer, pkg.FileName)));
             }
         }
 
@@ -553,7 +555,7 @@ namespace Nova.VFS.Tests.EditMode
             Assert.IsTrue(manifest.TryGetPackage(assetInfo.PackageName, out VFSPackageInfo pkgInfo));
             Assert.AreEqual(VFSPackageType.RawFile, pkgInfo.PackageType);
 
-            string builtFile = VFSEditorPaths.GetBuildPackagePath(pkgInfo.FileName);
+            string builtFile = VFSEditorPaths.GetBuildPackagePath(VFSPlatform.Windows, VFSEditorPaths.CurrentAppVersion, pkgInfo.FileName);
             string srcFile = Path.Combine(VFSEditorPaths.ProjectRootPath, unitySourcePath);
             CollectionAssert.AreEqual(File.ReadAllBytes(srcFile), File.ReadAllBytes(builtFile), $"RawFile 构建产物字节与源文件不一致: {vfsPath}");
         }

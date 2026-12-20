@@ -10,42 +10,25 @@ namespace Nova.VFS
 {
     /// <summary>
     /// VFS 运行时资源管理器：
-    /// 负责 AssetBundle / SceneBundle / RawFile 生命周期、双层引用计数、常驻包管理、
-    /// 同步接管本地异步加载、多消费者并发去重与隔离取消、场景自动回收及运行时诊断快照。
+    /// 协调包仓库（VFSPackageStore）与场景加载器（VFSSceneLoader），
+    /// 并负责资产级缓存与引用计数、统一共享异步加载管线、单消费者取消隔离及运行时诊断快照。
     /// </summary>
     internal sealed class VFSResourceManager
     {
-        private sealed class PackageEntry
+        private enum AssetLoadMode
         {
-            public readonly VFSPackageInfo Info;
-            public VFSStatus Status = VFSStatus.None;
-            public int RefCount;
-            public float LastZeroRefTime;
-            public AssetBundle Bundle;
-            public AssetBundleCreateRequest PendingCreateRequest;
-            public string LocalFilePath;
-            public string Error;
-            public VFSSharedAsyncGate LoadGate;
-            public CancellationTokenSource LoadCts;
-            public int ActiveWaiterCount;
-            public bool HasLoadingTask;
-
-            public bool IsReady =>
-                Status == VFSStatus.Succeed &&
-                (Info.PackageType == VFSPackageType.RawFile ? !string.IsNullOrEmpty(LocalFilePath) : Bundle != null);
-
-            public PackageEntry(VFSPackageInfo info)
-            {
-                Info = info;
-            }
+            SingleAsset,
+            AllSubAssets,
+            RawFile
         }
 
         private sealed class AssetEntry
         {
             public readonly VFSAssetInfo Info;
-            public readonly List<PackageEntry> HeldPackages = new List<PackageEntry>();
+            public readonly List<VFSPackageEntry> HeldPackages = new List<VFSPackageEntry>();
             public VFSStatus Status = VFSStatus.None;
             public int RefCount;
+            public float LoadProgress;
             public UnityEngine.Object LoadedAsset;
             public UnityEngine.Object[] LoadedSubAssets;
             public string RawFilePath;
@@ -62,36 +45,11 @@ namespace Nova.VFS
             }
         }
 
-        private sealed class SceneEntry
-        {
-            public readonly VFSAssetInfo Info;
-            public readonly List<PackageEntry> HeldPackages = new List<PackageEntry>();
-            public HandleState HandleState;
-            public int HandleGeneration;
-            public Scene LoadedScene;
-            public string SceneName;
-            public VFSStatus Status = VFSStatus.Loading;
-            public bool IsReleased;
-
-            public SceneEntry(VFSAssetInfo info)
-            {
-                Info = info;
-                SceneName = Path.GetFileNameWithoutExtension(info.UnityAssetPath);
-            }
-        }
-
         private readonly VFSManifest manifest;
-        private readonly IFileStorage storage;
-        private readonly VFSDownloadManager downloadManager;
-
-        private readonly Dictionary<string, PackageEntry> packages =
-            new Dictionary<string, PackageEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly VFSPackageStore packageStore;
+        private readonly VFSSceneLoader sceneLoader;
         private readonly Dictionary<string, AssetEntry> assets =
             new Dictionary<string, AssetEntry>(StringComparer.OrdinalIgnoreCase);
-        private readonly List<SceneEntry> scenes = new List<SceneEntry>();
-        private readonly HashSet<string> loadedResidentPackages =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private bool warmedUpCustomShaders;
         private bool isShutdown;
 
         /// <summary>
@@ -102,93 +60,39 @@ namespace Nova.VFS
         public VFSResourceManager(VFSManifest manifest, IFileStorage storage, VFSDownloadManager downloadManager)
         {
             this.manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
-            this.storage = storage ?? throw new ArgumentNullException(nameof(storage));
-            this.downloadManager = downloadManager ?? throw new ArgumentNullException(nameof(downloadManager));
+            if (storage == null)
+                throw new ArgumentNullException(nameof(storage));
+            if (downloadManager == null)
+                throw new ArgumentNullException(nameof(downloadManager));
 
-            SceneManager.sceneUnloaded += OnUnitySceneUnloaded;
+            packageStore = new VFSPackageStore(manifest, storage, downloadManager);
+            sceneLoader = new VFSSceneLoader(manifest, packageStore);
         }
 
         /// <summary>
         /// 预加载 vfs_monoscripts 常驻元数据脚本包（体积很小，幂等执行）。
         /// </summary>
-        public async UniTask LoadMonoScriptsResidentAsync(CancellationToken ct = default)
+        public UniTask LoadMonoScriptsResidentAsync(CancellationToken ct = default)
         {
-            if (manifest.TryGetPackage(VFSManifest.MonoScriptsPackageName, out VFSPackageInfo monoPkg) && monoPkg.IsResident)
-                await LoadSingleResidentPackageAsync(monoPkg, ct);
+            return packageStore.LoadMonoScriptsResidentAsync(ct);
         }
 
         /// <summary>
         /// 加载常驻着色器包（vfs_builtin_shaders / vfs_custom_shaders 及其他非 MonoScript 常驻包），并可选预热变体集合（幂等执行）。
         /// </summary>
-        public async UniTask LoadResidentShadersAsync(bool warmUpVariants = true, CancellationToken ct = default)
+        public UniTask LoadResidentShadersAsync(bool warmUpVariants = true, CancellationToken ct = default)
         {
-            List<VFSPackageInfo> residents = manifest.GetResidentPackages();
-            for (int i = 0; i < residents.Count; i++)
-            {
-                VFSPackageInfo pkgInfo = residents[i];
-                if (string.Equals(pkgInfo.PackageName, VFSManifest.MonoScriptsPackageName, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                ct.ThrowIfCancellationRequested();
-                PackageEntry entry = await LoadSingleResidentPackageAsync(pkgInfo, ct);
-
-                if (warmUpVariants &&
-                    !warmedUpCustomShaders &&
-                    entry.Bundle != null &&
-                    string.Equals(entry.Info.PackageName, VFSManifest.CustomShadersPackageName, StringComparison.OrdinalIgnoreCase))
-                {
-                    warmedUpCustomShaders = true;
-                    ShaderVariantCollection[] collections = entry.Bundle.LoadAllAssets<ShaderVariantCollection>();
-                    for (int c = 0; c < collections.Length; c++)
-                    {
-                        if (collections[c] != null && !collections[c].isWarmedUp)
-                            collections[c].WarmUp();
-                    }
-                }
-            }
-        }
-
-        private async UniTask<PackageEntry> LoadSingleResidentPackageAsync(VFSPackageInfo pkgInfo, CancellationToken ct)
-        {
-            PackageEntry entry = GetOrCreatePackageEntry(pkgInfo);
-            if (loadedResidentPackages.Add(pkgInfo.PackageName))
-                AddPackageRef(entry);
-
-            await EnsurePackageLoadedAsync(entry, ct);
-            return entry;
+            return packageStore.LoadResidentShadersAsync(warmUpVariants, ct);
         }
 
         public bool IsLocallyReady(VFSAssetInfo info)
         {
-            if (isShutdown || info == null)
-                return false;
-
-            List<VFSPackageInfo> deps = manifest.GetAllDependencies(info.PackageName, includeSelf: true);
-            if (deps.Count == 0)
-                return false;
-
-            for (int i = 0; i < deps.Count; i++)
-            {
-                VFSPackageInfo pkgInfo = deps[i];
-                if (packages.TryGetValue(pkgInfo.PackageName, out PackageEntry entry) && entry.IsReady)
-                    continue;
-
-                if (!storage.TryResolveLocalPackage(pkgInfo, out _, out _))
-                    return false;
-            }
-
-            return true;
+            return !isShutdown && packageStore.IsLocallyReady(info);
         }
 
         public HashSet<string> GetProtectedPackageFileNames()
         {
-            var protectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (PackageEntry pkg in packages.Values)
-            {
-                if (pkg.RefCount > 0 || pkg.HasLoadingTask || pkg.PendingCreateRequest != null)
-                    protectedFiles.Add(pkg.Info.FileName);
-            }
-            return protectedFiles;
+            return packageStore.GetProtectedPackageFileNames();
         }
 
         // =====================================================================
@@ -223,7 +127,7 @@ namespace Nova.VFS
                 return FailedRawSync($"资源 '{info.VfsPath}' 不是 RawFile（实际为 {info.Kind}）。");
 
             AssetEntry assetEntry = GetOrCreateRawAssetEntry(info);
-            if (assetEntry.Status == VFSStatus.Succeed && !string.IsNullOrEmpty(assetEntry.RawFilePath))
+            if (IsAssetEntryReady(assetEntry, AssetLoadMode.RawFile))
             {
                 assetEntry.RefCount++;
                 HandleState cached = CreateRawHandleState(assetEntry);
@@ -233,20 +137,18 @@ namespace Nova.VFS
             if (!manifest.TryGetPackage(info.PackageName, out VFSPackageInfo pkgInfo))
                 return FailedRawSync($"未找到 RawFile 对应的资源包: {info.PackageName}");
 
-            if (!storage.TryResolveLocalPackage(pkgInfo, out string localPath, out bool isPersistent))
-                return FailedRawSync($"同步加载失败：RawFile '{info.VfsPath}' 尚未下载到本地（同步 API 不阻塞等待网络，请先预下载或使用异步加载）。");
+            if (!packageStore.TryResolveAndVerifyLocalPackageSync(pkgInfo, $"RawFile '{info.VfsPath}'", out string localPath, out string resolveError))
+                return FailedRawSync(resolveError);
 
-            if (!storage.VerifyLocalPackageSync(pkgInfo, localPath, isPersistent))
-                return FailedRawSync($"同步加载失败：RawFile '{info.VfsPath}' 本地文件校验失败。");
-
-            PackageEntry pkgEntry = GetOrCreatePackageEntry(pkgInfo);
+            VFSPackageEntry pkgEntry = packageStore.GetOrCreatePackageEntry(pkgInfo);
             pkgEntry.LocalFilePath = localPath;
             pkgEntry.Status = VFSStatus.Succeed;
             pkgEntry.Error = null;
 
-            AttachHeldPackages(assetEntry, new List<PackageEntry> { pkgEntry });
+            AttachHeldPackages(assetEntry, new List<VFSPackageEntry> { pkgEntry });
             assetEntry.RawFilePath = localPath;
             assetEntry.Status = VFSStatus.Succeed;
+            assetEntry.LoadProgress = 1f;
             assetEntry.Error = null;
             assetEntry.RefCount++;
 
@@ -256,46 +158,7 @@ namespace Nova.VFS
 
         public SceneHandle LoadSceneSync(VFSAssetInfo info, LoadSceneParameters parameters)
         {
-            if (isShutdown)
-                return FailedSceneSync("VFS 已关闭。");
-            if (info == null)
-                return FailedSceneSync("场景元数据为空。");
-            if (info.Kind != VFSAssetKind.Scene)
-                return FailedSceneSync($"资源 '{info.VfsPath}' 不是场景（实际为 {info.Kind}）。");
-
-            if (!TryLoadPackageChainSync(info.PackageName, out List<PackageEntry> chain, out string error))
-                return FailedSceneSync(error);
-
-            var sceneEntry = new SceneEntry(info);
-            for (int i = 0; i < chain.Count; i++)
-            {
-                AddPackageRef(chain[i]);
-                sceneEntry.HeldPackages.Add(chain[i]);
-            }
-
-            try
-            {
-                Scene loadedScene = SceneManager.LoadScene(sceneEntry.SceneName, parameters);
-                if (!loadedScene.IsValid())
-                {
-                    ReleaseSceneEntry(sceneEntry);
-                    return FailedSceneSync($"场景同步加载失败: {sceneEntry.SceneName}");
-                }
-
-                sceneEntry.LoadedScene = loadedScene;
-                sceneEntry.Status = VFSStatus.Succeed;
-
-                HandleState state = HandleState.CreateImmediateSceneSuccess(loadedScene);
-                sceneEntry.HandleState = state;
-                sceneEntry.HandleGeneration = state.Generation;
-                scenes.Add(sceneEntry);
-                return new SceneHandle(state, state.Generation);
-            }
-            catch (Exception ex)
-            {
-                ReleaseSceneEntry(sceneEntry);
-                return FailedSceneSync($"场景同步加载异常: {ex.Message}");
-            }
+            return sceneLoader.LoadSceneSync(info, parameters);
         }
 
         public bool TryAcquireCloneLease(string guid, out HandleState state, out int generation)
@@ -330,16 +193,16 @@ namespace Nova.VFS
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
 
             AssetEntry assetEntry = GetOrCreateAssetEntry(info, assetType, subAssetName);
-            if (assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedAsset != null)
+            if (IsAssetEntryReady(assetEntry, AssetLoadMode.SingleAsset))
             {
                 assetEntry.RefCount++;
                 return HandleState.CreateImmediateAssetSuccess(assetEntry.LoadedAsset, () => ReleaseAssetRef(assetEntry));
             }
 
-            if (!TryLoadPackageChainSync(info.PackageName, out List<PackageEntry> chain, out string error))
+            if (!packageStore.TryLoadPackageChainSync(info.PackageName, out List<VFSPackageEntry> chain, out string error))
                 return HandleState.CreateImmediateFailure(error);
 
-            PackageEntry mainPkg = chain[chain.Count - 1];
+            VFSPackageEntry mainPkg = chain[chain.Count - 1];
             try
             {
                 UnityEngine.Object obj = LoadObjectFromBundleSync(mainPkg.Bundle, info.UnityAssetPath, assetType, subAssetName);
@@ -354,6 +217,7 @@ namespace Nova.VFS
                 AttachHeldPackages(assetEntry, chain);
                 assetEntry.LoadedAsset = obj;
                 assetEntry.Status = VFSStatus.Succeed;
+                assetEntry.LoadProgress = 1f;
                 assetEntry.Error = null;
                 assetEntry.RefCount++;
                 return HandleState.CreateImmediateAssetSuccess(obj, () => ReleaseAssetRef(assetEntry));
@@ -374,16 +238,16 @@ namespace Nova.VFS
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
 
             AssetEntry assetEntry = GetOrCreateAllSubAssetsEntry(info, assetType);
-            if (assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedSubAssets != null)
+            if (IsAssetEntryReady(assetEntry, AssetLoadMode.AllSubAssets))
             {
                 assetEntry.RefCount++;
                 return HandleState.CreateImmediateSubAssetsSuccess(assetEntry.LoadedSubAssets, () => ReleaseAssetRef(assetEntry));
             }
 
-            if (!TryLoadPackageChainSync(info.PackageName, out List<PackageEntry> chain, out string error))
+            if (!packageStore.TryLoadPackageChainSync(info.PackageName, out List<VFSPackageEntry> chain, out string error))
                 return HandleState.CreateImmediateFailure(error);
 
-            PackageEntry mainPkg = chain[chain.Count - 1];
+            VFSPackageEntry mainPkg = chain[chain.Count - 1];
             try
             {
                 UnityEngine.Object[] raw = mainPkg.Bundle.LoadAssetWithSubAssets(info.UnityAssetPath, assetType);
@@ -394,6 +258,7 @@ namespace Nova.VFS
                 AttachHeldPackages(assetEntry, chain);
                 assetEntry.LoadedSubAssets = matched;
                 assetEntry.Status = VFSStatus.Succeed;
+                assetEntry.LoadProgress = 1f;
                 assetEntry.Error = null;
                 assetEntry.RefCount++;
                 return HandleState.CreateImmediateSubAssetsSuccess(matched, () => ReleaseAssetRef(assetEntry));
@@ -405,148 +270,91 @@ namespace Nova.VFS
         }
 
         // =====================================================================
-        // 异步加载（多消费者共享底层任务 + 单消费者独立 Cancel 隔离）
+        // 异步加载（统一共享管线：多消费者共享任务与进度 + 单消费者取消隔离）
         // =====================================================================
 
         public AsyncAssetHandle LoadAssetAsync(VFSAssetInfo info, Type assetType, string subAssetName = null)
         {
-            HandleState state = StartLoadUnityAssetAsync(info, assetType ?? typeof(UnityEngine.Object), subAssetName);
+            HandleState state = StartAssetLoadAsync(
+                info,
+                AssetLoadMode.SingleAsset,
+                assetType ?? typeof(UnityEngine.Object),
+                subAssetName);
             return new AsyncAssetHandle(state, state.Generation);
         }
 
         public AsyncAssetHandle<T> LoadAssetAsync<T>(VFSAssetInfo info, string subAssetName = null) where T : UnityEngine.Object
         {
-            HandleState state = StartLoadUnityAssetAsync(info, typeof(T), subAssetName);
+            HandleState state = StartAssetLoadAsync(info, AssetLoadMode.SingleAsset, typeof(T), subAssetName);
             return new AsyncAssetHandle<T>(state, state.Generation);
         }
 
         public AsyncSubAssetsHandle<T> LoadAllSubAssetsAsync<T>(VFSAssetInfo info) where T : UnityEngine.Object
         {
-            HandleState state = StartLoadAllSubAssetsAsync(info, typeof(T));
+            HandleState state = StartAssetLoadAsync(info, AssetLoadMode.AllSubAssets, typeof(T), subAssetName: null);
             return new AsyncSubAssetsHandle<T>(state, state.Generation);
         }
 
         public AsyncRawAssetHandle LoadRawFileAsync(VFSAssetInfo info)
         {
-            if (isShutdown)
-                return FailedRawAsync("VFS 已关闭。");
-            if (info == null)
-                return FailedRawAsync("资源元数据为空。");
-            if (info.Kind != VFSAssetKind.RawFile)
-                return FailedRawAsync($"资源 '{info.VfsPath}' 不是 RawFile（实际为 {info.Kind}）。");
-
-            AssetEntry assetEntry = GetOrCreateRawAssetEntry(info);
-            assetEntry.RefCount++;
-
-            if (assetEntry.Status == VFSStatus.Succeed && !string.IsNullOrEmpty(assetEntry.RawFilePath))
-            {
-                HandleState cached = CreateRawHandleState(assetEntry);
-                return new AsyncRawAssetHandle(cached, cached.Generation);
-            }
-
-            var consumerCts = new CancellationTokenSource();
-            bool refReleased = false;
-            void ReleaseOnce()
-            {
-                if (refReleased)
-                    return;
-                refReleased = true;
-                ReleaseAssetRef(assetEntry);
-            }
-
-            float progress = 0f;
-            HandleState state = HandleState.Rent(
-                releaseCallback: () =>
-                {
-                    if (!consumerCts.IsCancellationRequested)
-                        consumerCts.Cancel();
-                    consumerCts.Dispose();
-                    ReleaseOnce();
-                },
-                cancelCallback: () =>
-                {
-                    if (!consumerCts.IsCancellationRequested)
-                        consumerCts.Cancel();
-                    ReleaseOnce();
-                },
-                progressCallback: () => progress);
-
-            int gen = state.Generation;
-            AwaitRawAssetForConsumerAsync(info, assetEntry, state, gen, p => progress = p, consumerCts.Token).Forget();
-            return new AsyncRawAssetHandle(state, gen);
+            HandleState state = StartAssetLoadAsync(info, AssetLoadMode.RawFile, assetType: null, subAssetName: null);
+            return new AsyncRawAssetHandle(state, state.Generation);
         }
 
         public AsyncSceneHandle LoadSceneAsync(VFSAssetInfo info, LoadSceneParameters parameters, bool allowSceneActivation)
         {
-            if (isShutdown)
-                return FailedSceneAsync("VFS 已关闭。");
-            if (info == null)
-                return FailedSceneAsync("场景元数据为空。");
-            if (info.Kind != VFSAssetKind.Scene)
-                return FailedSceneAsync($"资源 '{info.VfsPath}' 不是场景（实际为 {info.Kind}）。");
-
-            var sceneEntry = new SceneEntry(info);
-            var cts = new CancellationTokenSource();
-            float progress = 0f;
-            AsyncOperation unitySceneOp = null;
-            bool allowActivation = allowSceneActivation;
-            bool cancelRequested = false;
-
-            HandleState state = HandleState.Rent(
-                releaseCallback: null,
-                cancelCallback: () =>
-                {
-                    cancelRequested = true;
-                    if (!cts.IsCancellationRequested)
-                        cts.Cancel();
-                    // 若已进入 Additive 场景加载且处于挂起态，必须放行激活再立即卸载，防止卡死 Unity 异步场景队列
-                    if (unitySceneOp != null && parameters.loadSceneMode == LoadSceneMode.Additive)
-                        unitySceneOp.allowSceneActivation = true;
-                },
-                progressCallback: () => progress,
-                allowSceneActivationCallback: value =>
-                {
-                    allowActivation = value;
-                    if (unitySceneOp != null && !cancelRequested)
-                        unitySceneOp.allowSceneActivation = value;
-                },
-                initialAllowSceneActivation: allowSceneActivation,
-                returnToPool: false);
-
-            int gen = state.Generation;
-            sceneEntry.HandleState = state;
-            sceneEntry.HandleGeneration = gen;
-            scenes.Add(sceneEntry);
-
-            LoadSceneInternalAsync(
-                sceneEntry,
-                parameters,
-                () => allowActivation,
-                () => cancelRequested,
-                op => unitySceneOp = op,
-                p => progress = p,
-                cts).Forget();
-
-            return new AsyncSceneHandle(state, gen);
+            return sceneLoader.LoadSceneAsync(info, parameters, allowSceneActivation);
         }
 
-        private HandleState StartLoadUnityAssetAsync(VFSAssetInfo info, Type assetType, string subAssetName)
+        private HandleState StartAssetLoadAsync(VFSAssetInfo info, AssetLoadMode mode, Type assetType, string subAssetName)
         {
             if (isShutdown)
                 return HandleState.CreateImmediateFailure("VFS 已关闭。");
             if (info == null)
                 return HandleState.CreateImmediateFailure("资源元数据为空。");
-            if (info.Kind != VFSAssetKind.Asset)
-                return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
 
-            AssetEntry assetEntry = GetOrCreateAssetEntry(info, assetType, subAssetName);
+            VFSAssetKind expectedKind = mode == AssetLoadMode.RawFile ? VFSAssetKind.RawFile : VFSAssetKind.Asset;
+            if (info.Kind != expectedKind)
+            {
+                string expectedName = expectedKind == VFSAssetKind.RawFile ? "RawFile" : "普通资产";
+                return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是{expectedName}（实际为 {info.Kind}）。");
+            }
+
+            AssetEntry assetEntry = mode switch
+            {
+                AssetLoadMode.SingleAsset => GetOrCreateAssetEntry(info, assetType, subAssetName),
+                AssetLoadMode.AllSubAssets => GetOrCreateAllSubAssetsEntry(info, assetType),
+                AssetLoadMode.RawFile => GetOrCreateRawAssetEntry(info),
+                _ => throw new ArgumentOutOfRangeException(nameof(mode))
+            };
+
             assetEntry.RefCount++;
 
-            if (assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedAsset != null)
-                return HandleState.CreateImmediateAssetSuccess(assetEntry.LoadedAsset, () => ReleaseAssetRef(assetEntry));
+            if (IsAssetEntryReady(assetEntry, mode))
+                return CreateImmediateSuccessState(assetEntry, mode);
 
+            // consumerCts 严格由 AwaitAssetForConsumerAsync 的 finally 唯一负责 Dispose：
+            // - Cancel() 后未调用 Release() 也能立即回收 CTS；
+            // - 正常加载完成后 CTS 立即释放，无需随句柄长期驻留；
+            // - 后续调用 Release() 或重复 Cancel() 均通过 ctsDisposed 守卫避免 ObjectDisposedException。
             var consumerCts = new CancellationTokenSource();
+            bool ctsDisposed = false;
             bool refReleased = false;
+
+            void CancelConsumer()
+            {
+                if (!ctsDisposed && !consumerCts.IsCancellationRequested)
+                    consumerCts.Cancel();
+            }
+
+            void DisposeConsumerCts()
+            {
+                if (ctsDisposed)
+                    return;
+                ctsDisposed = true;
+                consumerCts.Dispose();
+            }
+
             void ReleaseOnce()
             {
                 if (refReleased)
@@ -555,96 +363,56 @@ namespace Nova.VFS
                 ReleaseAssetRef(assetEntry);
             }
 
-            float progress = 0f;
             HandleState state = HandleState.Rent(
                 releaseCallback: () =>
                 {
-                    if (!consumerCts.IsCancellationRequested)
-                        consumerCts.Cancel();
-                    consumerCts.Dispose();
+                    CancelConsumer();
                     ReleaseOnce();
                 },
                 cancelCallback: () =>
                 {
-                    if (!consumerCts.IsCancellationRequested)
-                        consumerCts.Cancel();
+                    CancelConsumer();
                     ReleaseOnce();
                 },
-                progressCallback: () => progress);
+                progressCallback: () => assetEntry.LoadProgress);
 
             int gen = state.Generation;
-            AwaitSingleAssetForConsumerAsync(info, assetType, subAssetName, assetEntry, state, gen, p => progress = p, consumerCts.Token).Forget();
+            AwaitAssetForConsumerAsync(
+                info,
+                mode,
+                assetType,
+                subAssetName,
+                assetEntry,
+                state,
+                gen,
+                consumerCts.Token,
+                DisposeConsumerCts).Forget();
             return state;
         }
 
-        private HandleState StartLoadAllSubAssetsAsync(VFSAssetInfo info, Type assetType)
-        {
-            if (isShutdown)
-                return HandleState.CreateImmediateFailure("VFS 已关闭。");
-            if (info == null)
-                return HandleState.CreateImmediateFailure("资源元数据为空。");
-            if (info.Kind != VFSAssetKind.Asset)
-                return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
-
-            AssetEntry assetEntry = GetOrCreateAllSubAssetsEntry(info, assetType);
-            assetEntry.RefCount++;
-
-            if (assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedSubAssets != null)
-                return HandleState.CreateImmediateSubAssetsSuccess(assetEntry.LoadedSubAssets, () => ReleaseAssetRef(assetEntry));
-
-            var consumerCts = new CancellationTokenSource();
-            bool refReleased = false;
-            void ReleaseOnce()
-            {
-                if (refReleased)
-                    return;
-                refReleased = true;
-                ReleaseAssetRef(assetEntry);
-            }
-
-            float progress = 0f;
-            HandleState state = HandleState.Rent(
-                releaseCallback: () =>
-                {
-                    if (!consumerCts.IsCancellationRequested)
-                        consumerCts.Cancel();
-                    consumerCts.Dispose();
-                    ReleaseOnce();
-                },
-                cancelCallback: () =>
-                {
-                    if (!consumerCts.IsCancellationRequested)
-                        consumerCts.Cancel();
-                    ReleaseOnce();
-                },
-                progressCallback: () => progress);
-
-            int gen = state.Generation;
-            AwaitAllSubAssetsForConsumerAsync(info, assetType, assetEntry, state, gen, p => progress = p, consumerCts.Token).Forget();
-            return state;
-        }
-
-        private async UniTaskVoid AwaitSingleAssetForConsumerAsync(
+        private async UniTaskVoid AwaitAssetForConsumerAsync(
             VFSAssetInfo info,
+            AssetLoadMode mode,
             Type assetType,
             string subAssetName,
             AssetEntry assetEntry,
             HandleState state,
             int gen,
-            Action<float> setProgress,
-            CancellationToken consumerCt)
+            CancellationToken consumerCt,
+            Action disposeConsumerCts)
         {
             bool trackedWaiter = false;
             try
             {
-                if (!assetEntry.IsLoading && !(assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedAsset != null))
+                if (!assetEntry.IsLoading && !IsAssetEntryReady(assetEntry, mode))
                 {
                     assetEntry.IsLoading = true;
                     assetEntry.Status = VFSStatus.Loading;
+                    assetEntry.LoadProgress = 0f;
                     assetEntry.LoadGate = new VFSSharedAsyncGate();
-                    assetEntry.LoadCts?.Dispose();
-                    assetEntry.LoadCts = new CancellationTokenSource();
-                    LoadSingleAssetSharedAsync(info, assetType, subAssetName, assetEntry, assetEntry.LoadGate, assetEntry.LoadCts.Token, setProgress).Forget();
+                    var sharedCts = new CancellationTokenSource();
+                    assetEntry.LoadCts = sharedCts;
+                    RunSharedAssetLoadAsync(info, mode, assetType, subAssetName, assetEntry, assetEntry.LoadGate, sharedCts).Forget();
                 }
 
                 VFSSharedAsyncGate gate = assetEntry.LoadGate;
@@ -659,14 +427,14 @@ namespace Nova.VFS
                 if (!state.IsValid(gen))
                     return;
 
-                if (assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedAsset != null)
+                if (IsAssetEntryReady(assetEntry, mode))
                 {
-                    setProgress(1f);
-                    state.MarkAssetSucceeded(assetEntry.LoadedAsset);
+                    assetEntry.LoadProgress = 1f;
+                    MarkHandleSucceeded(state, assetEntry, mode);
                 }
                 else
                 {
-                    state.MarkFailed(assetEntry.Error ?? $"资产加载失败: {info.VfsPath}");
+                    state.MarkFailed(assetEntry.Error ?? GetDefaultLoadError(info, mode));
                 }
             }
             catch (OperationCanceledException)
@@ -683,50 +451,108 @@ namespace Nova.VFS
             {
                 if (trackedWaiter)
                     DecrementAssetWaiter(assetEntry);
+                disposeConsumerCts();
             }
         }
 
-        private async UniTaskVoid LoadSingleAssetSharedAsync(
+        private async UniTaskVoid RunSharedAssetLoadAsync(
             VFSAssetInfo info,
+            AssetLoadMode mode,
             Type assetType,
             string subAssetName,
             AssetEntry assetEntry,
             VFSSharedAsyncGate gate,
-            CancellationToken sharedCt,
-            Action<float> setProgress)
+            CancellationTokenSource sharedCts)
         {
+            CancellationToken sharedCt = sharedCts.Token;
+            var pinnedEntries = new List<VFSPackageEntry>();
+            bool ownershipTransferred = false;
             try
             {
                 List<VFSPackageInfo> depInfos = manifest.GetAllDependencies(info.PackageName, includeSelf: true);
                 if (depInfos.Count == 0)
-                    throw new KeyNotFoundException($"清单中未找到资源包: {info.PackageName}");
+                {
+                    string missingDesc = mode == AssetLoadMode.RawFile ? "RawFile 资源包" : "资源包";
+                    throw new KeyNotFoundException($"清单中未找到{missingDesc}: {info.PackageName}");
+                }
 
-                var pkgEntries = new List<PackageEntry>(depInfos.Count);
+                float depProgressWeight = mode == AssetLoadMode.RawFile ? 0.95f : 0.75f;
+                pinnedEntries.Capacity = depInfos.Count;
                 for (int i = 0; i < depInfos.Count; i++)
                 {
                     sharedCt.ThrowIfCancellationRequested();
                     if (isShutdown)
                         throw new OperationCanceledException("VFS 已关闭。");
-                    PackageEntry pkg = GetOrCreatePackageEntry(depInfos[i]);
-                    await EnsurePackageLoadedAsync(pkg, sharedCt);
-                    pkgEntries.Add(pkg);
-                    setProgress(0.75f * (i + 1) / depInfos.Count);
+
+                    VFSPackageEntry pkg = packageStore.GetOrCreatePackageEntry(depInfos[i]);
+                    await packageStore.EnsurePackageLoadedAsync(pkg, sharedCt);
+                    if (isShutdown)
+                        throw new OperationCanceledException("VFS 已关闭。");
+
+                    // 立即临时钉住已加载完成的依赖包，防止后续依赖下载/加载期间触发 UnloadUnusedAsync 将其提前卸载
+                    packageStore.AddPackageRef(pkg);
+                    pinnedEntries.Add(pkg);
+                    assetEntry.LoadProgress = depProgressWeight * (i + 1) / depInfos.Count;
                 }
 
                 sharedCt.ThrowIfCancellationRequested();
                 if (isShutdown)
                     throw new OperationCanceledException("VFS 已关闭。");
 
-                AttachHeldPackages(assetEntry, pkgEntries);
+                VFSPackageEntry mainPkg = pinnedEntries[pinnedEntries.Count - 1];
+                TransferOrReleasePinnedPackages(assetEntry, pinnedEntries);
+                ownershipTransferred = true;
 
-                PackageEntry mainPkg = pkgEntries[pkgEntries.Count - 1];
+                await LoadPayloadFromMainPackageAsync(info, mode, assetType, subAssetName, assetEntry, mainPkg);
+
+                assetEntry.Status = VFSStatus.Succeed;
+                assetEntry.LoadProgress = 1f;
+                assetEntry.Error = null;
+            }
+            catch (Exception ex)
+            {
+                // 守卫：防止并发同步加载已将 assetEntry 置为 Succeed 后被异步迟到的失败/取消覆写
+                if (!IsAssetEntryReady(assetEntry, mode))
+                {
+                    assetEntry.Status = VFSStatus.Failed;
+                    assetEntry.Error = ex.Message;
+                }
+            }
+            finally
+            {
+                if (!ownershipTransferred)
+                    packageStore.ReleasePinnedPackages(pinnedEntries);
+                assetEntry.IsLoading = false;
+                if (ReferenceEquals(assetEntry.LoadCts, sharedCts))
+                    assetEntry.LoadCts = null;
+                sharedCts.Dispose();
+                gate.Complete();
+            }
+        }
+
+        private async UniTask LoadPayloadFromMainPackageAsync(
+            VFSAssetInfo info,
+            AssetLoadMode mode,
+            Type assetType,
+            string subAssetName,
+            AssetEntry assetEntry,
+            VFSPackageEntry mainPkg)
+        {
+            if (mode == AssetLoadMode.RawFile)
+            {
+                assetEntry.RawFilePath = mainPkg.LocalFilePath;
+                return;
+            }
+
+            if (mode == AssetLoadMode.SingleAsset)
+            {
                 bool hasSubAsset = !string.IsNullOrEmpty(subAssetName);
                 AssetBundleRequest req = hasSubAsset
                     ? mainPkg.Bundle.LoadAssetWithSubAssetsAsync(info.UnityAssetPath, assetType)
                     : mainPkg.Bundle.LoadAssetAsync(info.UnityAssetPath, assetType);
                 while (!req.isDone)
                 {
-                    setProgress(0.75f + req.progress * 0.25f);
+                    assetEntry.LoadProgress = 0.75f + req.progress * 0.25f;
                     await UniTask.Yield(PlayerLoopTiming.Update);
                 }
 
@@ -744,565 +570,80 @@ namespace Nova.VFS
                 }
 
                 assetEntry.LoadedAsset = loaded;
-                assetEntry.Status = VFSStatus.Succeed;
-                assetEntry.Error = null;
-            }
-            catch (Exception ex)
-            {
-                assetEntry.Status = VFSStatus.Failed;
-                assetEntry.Error = ex.Message;
-            }
-            finally
-            {
-                assetEntry.IsLoading = false;
-                gate.Complete();
-            }
-        }
-
-        private async UniTaskVoid AwaitAllSubAssetsForConsumerAsync(
-            VFSAssetInfo info,
-            Type assetType,
-            AssetEntry assetEntry,
-            HandleState state,
-            int gen,
-            Action<float> setProgress,
-            CancellationToken consumerCt)
-        {
-            bool trackedWaiter = false;
-            try
-            {
-                if (!assetEntry.IsLoading && !(assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedSubAssets != null))
-                {
-                    assetEntry.IsLoading = true;
-                    assetEntry.Status = VFSStatus.Loading;
-                    assetEntry.LoadGate = new VFSSharedAsyncGate();
-                    assetEntry.LoadCts?.Dispose();
-                    assetEntry.LoadCts = new CancellationTokenSource();
-                    LoadAllSubAssetsSharedAsync(info, assetType, assetEntry, assetEntry.LoadGate, assetEntry.LoadCts.Token, setProgress).Forget();
-                }
-
-                VFSSharedAsyncGate gate = assetEntry.LoadGate;
-                if (assetEntry.IsLoading && gate != null)
-                {
-                    assetEntry.ActiveWaiterCount++;
-                    trackedWaiter = true;
-                    await gate.WaitAsync(consumerCt);
-                }
-
-                consumerCt.ThrowIfCancellationRequested();
-                if (!state.IsValid(gen))
-                    return;
-
-                if (assetEntry.Status == VFSStatus.Succeed && assetEntry.LoadedSubAssets != null)
-                {
-                    setProgress(1f);
-                    state.MarkSubAssetsSucceeded(assetEntry.LoadedSubAssets);
-                }
-                else
-                {
-                    state.MarkFailed(assetEntry.Error ?? $"子资产集合加载失败: {info.VfsPath}");
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                if (state.IsValid(gen))
-                    state.MarkCanceled();
-            }
-            catch (Exception ex)
-            {
-                if (state.IsValid(gen))
-                    state.MarkFailed(ex.Message);
-            }
-            finally
-            {
-                if (trackedWaiter)
-                    DecrementAssetWaiter(assetEntry);
-            }
-        }
-
-        private async UniTaskVoid LoadAllSubAssetsSharedAsync(
-            VFSAssetInfo info,
-            Type assetType,
-            AssetEntry assetEntry,
-            VFSSharedAsyncGate gate,
-            CancellationToken sharedCt,
-            Action<float> setProgress)
-        {
-            try
-            {
-                List<VFSPackageInfo> depInfos = manifest.GetAllDependencies(info.PackageName, includeSelf: true);
-                if (depInfos.Count == 0)
-                    throw new KeyNotFoundException($"清单中未找到资源包: {info.PackageName}");
-
-                var pkgEntries = new List<PackageEntry>(depInfos.Count);
-                for (int i = 0; i < depInfos.Count; i++)
-                {
-                    sharedCt.ThrowIfCancellationRequested();
-                    if (isShutdown)
-                        throw new OperationCanceledException("VFS 已关闭。");
-                    PackageEntry pkg = GetOrCreatePackageEntry(depInfos[i]);
-                    await EnsurePackageLoadedAsync(pkg, sharedCt);
-                    pkgEntries.Add(pkg);
-                    setProgress(0.75f * (i + 1) / depInfos.Count);
-                }
-
-                sharedCt.ThrowIfCancellationRequested();
-                if (isShutdown)
-                    throw new OperationCanceledException("VFS 已关闭。");
-
-                AttachHeldPackages(assetEntry, pkgEntries);
-
-                PackageEntry mainPkg = pkgEntries[pkgEntries.Count - 1];
-                AssetBundleRequest req = mainPkg.Bundle.LoadAssetWithSubAssetsAsync(info.UnityAssetPath, assetType);
-                while (!req.isDone)
-                {
-                    setProgress(0.75f + req.progress * 0.25f);
-                    await UniTask.Yield(PlayerLoopTiming.Update);
-                }
-
-                if (isShutdown)
-                    throw new OperationCanceledException("VFS 已关闭。");
-
-                UnityEngine.Object[] matched = FilterMatchingSubAssets(req.allAssets, assetType);
-                if (matched.Length == 0)
-                    throw new FileNotFoundException($"无法从包 '{mainPkg.Info.PackageName}' 加载类型为 {assetType.Name} 的子资产: {info.UnityAssetPath}");
-
-                assetEntry.LoadedSubAssets = matched;
-                assetEntry.Status = VFSStatus.Succeed;
-                assetEntry.Error = null;
-            }
-            catch (Exception ex)
-            {
-                assetEntry.Status = VFSStatus.Failed;
-                assetEntry.Error = ex.Message;
-            }
-            finally
-            {
-                assetEntry.IsLoading = false;
-                gate.Complete();
-            }
-        }
-
-        private async UniTaskVoid AwaitRawAssetForConsumerAsync(
-            VFSAssetInfo info,
-            AssetEntry assetEntry,
-            HandleState state,
-            int gen,
-            Action<float> setProgress,
-            CancellationToken consumerCt)
-        {
-            bool trackedWaiter = false;
-            try
-            {
-                if (!assetEntry.IsLoading && !(assetEntry.Status == VFSStatus.Succeed && !string.IsNullOrEmpty(assetEntry.RawFilePath)))
-                {
-                    assetEntry.IsLoading = true;
-                    assetEntry.Status = VFSStatus.Loading;
-                    assetEntry.LoadGate = new VFSSharedAsyncGate();
-                    assetEntry.LoadCts?.Dispose();
-                    assetEntry.LoadCts = new CancellationTokenSource();
-                    LoadRawSharedAsync(info, assetEntry, assetEntry.LoadGate, assetEntry.LoadCts.Token, setProgress).Forget();
-                }
-
-                VFSSharedAsyncGate gate = assetEntry.LoadGate;
-                if (assetEntry.IsLoading && gate != null)
-                {
-                    assetEntry.ActiveWaiterCount++;
-                    trackedWaiter = true;
-                    await gate.WaitAsync(consumerCt);
-                }
-
-                consumerCt.ThrowIfCancellationRequested();
-                if (!state.IsValid(gen))
-                    return;
-
-                if (assetEntry.Status == VFSStatus.Succeed && !string.IsNullOrEmpty(assetEntry.RawFilePath))
-                {
-                    setProgress(1f);
-                    state.MarkRawSucceeded(
-                        assetEntry.RawFilePath,
-                        cache => ReadRawBytesForEntry(assetEntry, cache),
-                        () => ReadRawBytesForEntry(assetEntry, cacheInMemory: true));
-                }
-                else
-                {
-                    state.MarkFailed(assetEntry.Error ?? $"RawFile 加载失败: {info.VfsPath}");
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                if (state.IsValid(gen))
-                    state.MarkCanceled();
-            }
-            catch (Exception ex)
-            {
-                if (state.IsValid(gen))
-                    state.MarkFailed(ex.Message);
-            }
-            finally
-            {
-                if (trackedWaiter)
-                    DecrementAssetWaiter(assetEntry);
-            }
-        }
-
-        private async UniTaskVoid LoadRawSharedAsync(
-            VFSAssetInfo info,
-            AssetEntry assetEntry,
-            VFSSharedAsyncGate gate,
-            CancellationToken sharedCt,
-            Action<float> setProgress)
-        {
-            try
-            {
-                if (!manifest.TryGetPackage(info.PackageName, out VFSPackageInfo pkgInfo))
-                    throw new KeyNotFoundException($"清单中未找到 RawFile 资源包: {info.PackageName}");
-
-                PackageEntry pkgEntry = GetOrCreatePackageEntry(pkgInfo);
-                await EnsurePackageLoadedAsync(pkgEntry, sharedCt);
-                setProgress(0.95f);
-
-                sharedCt.ThrowIfCancellationRequested();
-                if (isShutdown)
-                    throw new OperationCanceledException("VFS 已关闭。");
-
-                AttachHeldPackages(assetEntry, new List<PackageEntry> { pkgEntry });
-                assetEntry.RawFilePath = pkgEntry.LocalFilePath;
-                assetEntry.Status = VFSStatus.Succeed;
-                assetEntry.Error = null;
-            }
-            catch (Exception ex)
-            {
-                assetEntry.Status = VFSStatus.Failed;
-                assetEntry.Error = ex.Message;
-            }
-            finally
-            {
-                assetEntry.IsLoading = false;
-                gate.Complete();
-            }
-        }
-
-        private async UniTaskVoid LoadSceneInternalAsync(
-            SceneEntry sceneEntry,
-            LoadSceneParameters parameters,
-            Func<bool> getAllowActivation,
-            Func<bool> isCancelRequested,
-            Action<AsyncOperation> setUnityOp,
-            Action<float> setProgress,
-            CancellationTokenSource cts)
-        {
-            CancellationToken ct = cts.Token;
-            try
-            {
-                List<VFSPackageInfo> depInfos = manifest.GetAllDependencies(sceneEntry.Info.PackageName, includeSelf: true);
-                if (depInfos.Count == 0)
-                    throw new KeyNotFoundException($"清单中未找到场景包: {sceneEntry.Info.PackageName}");
-
-                var pkgEntries = new List<PackageEntry>(depInfos.Count);
-                for (int i = 0; i < depInfos.Count; i++)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    PackageEntry pkg = GetOrCreatePackageEntry(depInfos[i]);
-                    await EnsurePackageLoadedAsync(pkg, ct);
-                    pkgEntries.Add(pkg);
-                    setProgress(0.6f * (i + 1) / depInfos.Count);
-                }
-
-                ct.ThrowIfCancellationRequested();
-                if (sceneEntry.IsReleased || isCancelRequested())
-                {
-                    sceneEntry.Status = VFSStatus.Canceled;
-                    ReleaseSceneEntry(sceneEntry);
-                    return;
-                }
-
-                for (int i = 0; i < pkgEntries.Count; i++)
-                {
-                    AddPackageRef(pkgEntries[i]);
-                    sceneEntry.HeldPackages.Add(pkgEntries[i]);
-                }
-
-                AsyncOperation op = SceneManager.LoadSceneAsync(sceneEntry.SceneName, parameters);
-                if (op == null)
-                    throw new InvalidOperationException($"Unity 无法启动场景加载: {sceneEntry.SceneName}");
-
-                setUnityOp(op);
-                op.allowSceneActivation = getAllowActivation();
-
-                while (!op.isDone)
-                {
-                    if (isCancelRequested() && parameters.loadSceneMode == LoadSceneMode.Additive && !op.allowSceneActivation)
-                        op.allowSceneActivation = true;
-                    else if (!isCancelRequested() && op.allowSceneActivation != getAllowActivation())
-                        op.allowSceneActivation = getAllowActivation();
-
-                    setProgress(0.6f + op.progress * 0.4f);
-                    await UniTask.Yield(PlayerLoopTiming.Update);
-                }
-
-                Scene loaded = FindNewlyLoadedScene(sceneEntry.SceneName);
-                sceneEntry.LoadedScene = loaded;
-
-                if (isCancelRequested())
-                {
-                    sceneEntry.Status = VFSStatus.Canceled;
-                    if (parameters.loadSceneMode == LoadSceneMode.Additive && loaded.IsValid() && loaded.isLoaded)
-                    {
-                        // Additive 场景取消后立即卸载，由 sceneUnloaded 回调回收包引用计数
-                        _ = SceneManager.UnloadSceneAsync(loaded);
-                    }
-                    else if (!loaded.IsValid())
-                    {
-                        ReleaseSceneEntry(sceneEntry);
-                    }
-                    return;
-                }
-
-                sceneEntry.Status = VFSStatus.Succeed;
-                setProgress(1f);
-
-                if (!sceneEntry.IsReleased && sceneEntry.HandleState.IsValid(sceneEntry.HandleGeneration))
-                    sceneEntry.HandleState.MarkSceneSucceeded(loaded);
-            }
-            catch (OperationCanceledException)
-            {
-                sceneEntry.Status = VFSStatus.Canceled;
-                if (!sceneEntry.IsReleased && sceneEntry.HandleState.IsValid(sceneEntry.HandleGeneration))
-                    sceneEntry.HandleState.MarkCanceled();
-                ReleaseSceneEntry(sceneEntry);
-            }
-            catch (Exception ex)
-            {
-                sceneEntry.Status = VFSStatus.Failed;
-                if (!sceneEntry.IsReleased && sceneEntry.HandleState.IsValid(sceneEntry.HandleGeneration))
-                    sceneEntry.HandleState.MarkFailed(ex.Message);
-                ReleaseSceneEntry(sceneEntry);
-            }
-            finally
-            {
-                cts.Dispose();
-            }
-        }
-
-        private Scene FindNewlyLoadedScene(string sceneName)
-        {
-            var trackedHandles = new HashSet<int>();
-            for (int i = 0; i < scenes.Count; i++)
-            {
-                if (scenes[i].LoadedScene.IsValid())
-                    trackedHandles.Add(scenes[i].LoadedScene.handle);
-            }
-
-            for (int i = SceneManager.sceneCount - 1; i >= 0; i--)
-            {
-                Scene candidate = SceneManager.GetSceneAt(i);
-                if (candidate.IsValid() &&
-                    string.Equals(candidate.name, sceneName, StringComparison.OrdinalIgnoreCase) &&
-                    !trackedHandles.Contains(candidate.handle))
-                {
-                    return candidate;
-                }
-            }
-
-            return SceneManager.GetSceneByName(sceneName);
-        }
-
-        // =====================================================================
-        // 包加载核心（同步接管本地异步加载 + 共享异步加载）
-        // =====================================================================
-
-        private bool TryLoadPackageChainSync(string mainPackageName, out List<PackageEntry> chain, out string error)
-        {
-            chain = null;
-            List<VFSPackageInfo> depInfos = manifest.GetAllDependencies(mainPackageName, includeSelf: true);
-            if (depInfos.Count == 0)
-            {
-                error = $"清单中未找到资源包: {mainPackageName}";
-                return false;
-            }
-
-            // 先检查整条依赖链是否全部本地就绪，避免只加载一半后失败
-            var localPaths = new string[depInfos.Count];
-            var entries = new List<PackageEntry>(depInfos.Count);
-
-            for (int i = 0; i < depInfos.Count; i++)
-            {
-                PackageEntry pkg = GetOrCreatePackageEntry(depInfos[i]);
-                entries.Add(pkg);
-
-                if (pkg.IsReady)
-                    continue;
-
-                // Unity 官方支持的同步接管机制：当本地 AssetBundle.LoadFromFileAsync 尚未完成时，
-                // 直接访问 AssetBundleCreateRequest.assetBundle 会在主线程阻塞直至加载完成并返回同一句柄，
-                // 不会触发重复加载同一 AB 文件的冲突报错。
-                if (pkg.PendingCreateRequest != null)
-                    continue;
-
-                if (!storage.TryResolveLocalPackage(pkg.Info, out string localPath, out bool isPersistent))
-                {
-                    error = $"同步加载失败：资源包 '{pkg.Info.PackageName}' 尚未下载到本地（同步 API 不阻塞等待网络，请先预下载或改用异步 API）。";
-                    return false;
-                }
-
-                if (!storage.VerifyLocalPackageSync(pkg.Info, localPath, isPersistent))
-                {
-                    error = $"同步加载失败：资源包 '{pkg.Info.PackageName}' 本地校验失败。";
-                    return false;
-                }
-
-                localPaths[i] = localPath;
-            }
-
-            // 全部本地就绪，依次同步加载（或同步接管在途本地异步请求）
-            for (int i = 0; i < entries.Count; i++)
-            {
-                PackageEntry pkg = entries[i];
-                if (pkg.IsReady)
-                    continue;
-
-                if (pkg.PendingCreateRequest != null)
-                {
-                    // Unity 官方支持的同步接管：直接读取 PendingCreateRequest.assetBundle 同步完成当前本地异步加载
-                    AssetBundle ab = pkg.PendingCreateRequest.assetBundle;
-                    pkg.PendingCreateRequest = null;
-                    if (ab == null)
-                    {
-                        pkg.Status = VFSStatus.Failed;
-                        error = $"同步接管 AssetBundle 失败: {pkg.Info.PackageName}";
-                        return false;
-                    }
-                    pkg.Bundle = ab;
-                    pkg.Status = VFSStatus.Succeed;
-                    continue;
-                }
-
-                if (pkg.Info.PackageType == VFSPackageType.RawFile)
-                {
-                    pkg.LocalFilePath = localPaths[i];
-                    pkg.Status = VFSStatus.Succeed;
-                }
-                else
-                {
-                    AssetBundle ab = AssetBundle.LoadFromFile(localPaths[i]);
-                    if (ab == null)
-                    {
-                        pkg.Status = VFSStatus.Failed;
-                        error = $"AssetBundle.LoadFromFile 失败: {localPaths[i]}";
-                        return false;
-                    }
-                    pkg.Bundle = ab;
-                    pkg.LocalFilePath = localPaths[i];
-                    pkg.Status = VFSStatus.Succeed;
-                }
-            }
-
-            chain = entries;
-            error = null;
-            return true;
-        }
-
-        private async UniTask EnsurePackageLoadedAsync(PackageEntry pkg, CancellationToken ct)
-        {
-            if (pkg.IsReady)
                 return;
-
-            ct.ThrowIfCancellationRequested();
-
-            if (!pkg.HasLoadingTask)
-            {
-                pkg.Status = VFSStatus.Loading;
-                pkg.HasLoadingTask = true;
-                pkg.LoadGate = new VFSSharedAsyncGate();
-                pkg.LoadCts?.Dispose();
-                pkg.LoadCts = new CancellationTokenSource();
-                LoadPackageCoreAsync(pkg, pkg.LoadGate, pkg.LoadCts.Token).Forget();
             }
 
-            VFSSharedAsyncGate gate = pkg.LoadGate;
-            pkg.ActiveWaiterCount++;
-            try
+            AssetBundleRequest allReq = mainPkg.Bundle.LoadAssetWithSubAssetsAsync(info.UnityAssetPath, assetType);
+            while (!allReq.isDone)
             {
-                if (gate != null)
-                    await gate.WaitAsync(ct);
-            }
-            finally
-            {
-                pkg.ActiveWaiterCount--;
-                if (pkg.ActiveWaiterCount <= 0 && pkg.HasLoadingTask && pkg.LoadCts != null && !pkg.LoadCts.IsCancellationRequested)
-                    pkg.LoadCts.Cancel();
+                assetEntry.LoadProgress = 0.75f + allReq.progress * 0.25f;
+                await UniTask.Yield(PlayerLoopTiming.Update);
             }
 
-            if (pkg.Status != VFSStatus.Succeed)
-                throw new InvalidOperationException(pkg.Error ?? $"资源包加载失败: {pkg.Info.PackageName}");
+            if (isShutdown)
+                throw new OperationCanceledException("VFS 已关闭。");
+
+            UnityEngine.Object[] matched = FilterMatchingSubAssets(allReq.allAssets, assetType);
+            if (matched.Length == 0)
+                throw new FileNotFoundException($"无法从包 '{mainPkg.Info.PackageName}' 加载类型为 {assetType.Name} 的子资产: {info.UnityAssetPath}");
+
+            assetEntry.LoadedSubAssets = matched;
         }
 
-        private async UniTaskVoid LoadPackageCoreAsync(PackageEntry pkg, VFSSharedAsyncGate gate, CancellationToken sharedCt)
+        private static bool IsAssetEntryReady(AssetEntry entry, AssetLoadMode mode)
         {
-            try
+            if (entry.Status != VFSStatus.Succeed)
+                return false;
+
+            return mode switch
             {
-                string localPath = await downloadManager.EnsurePackageLocalAsync(pkg.Info, null, sharedCt);
-                if (isShutdown)
-                    throw new OperationCanceledException("VFS 已关闭。");
+                AssetLoadMode.SingleAsset => entry.LoadedAsset != null,
+                AssetLoadMode.AllSubAssets => entry.LoadedSubAssets != null,
+                AssetLoadMode.RawFile => !string.IsNullOrEmpty(entry.RawFilePath),
+                _ => false
+            };
+        }
 
-                if (pkg.IsReady)
-                    return;
-
-                if (pkg.Info.PackageType == VFSPackageType.RawFile)
-                {
-                    pkg.LocalFilePath = localPath;
-                    pkg.Status = VFSStatus.Succeed;
-                    pkg.Error = null;
-                    return;
-                }
-
-                AssetBundleCreateRequest req = AssetBundle.LoadFromFileAsync(localPath);
-                pkg.PendingCreateRequest = req;
-                await req;
-
-                // 若等待期间已被同步加载接管，直接返回
-                if (pkg.Status == VFSStatus.Succeed && pkg.Bundle != null)
-                {
-                    pkg.PendingCreateRequest = null;
-                    return;
-                }
-
-                AssetBundle ab = req.assetBundle;
-                pkg.PendingCreateRequest = null;
-
-                if (isShutdown)
-                {
-                    if (ab != null)
-                        ab.Unload(true);
-                    throw new OperationCanceledException("VFS 已关闭。");
-                }
-
-                if (ab == null)
-                    throw new IOException($"AssetBundle.LoadFromFileAsync 返回空对象: {localPath}");
-
-                pkg.Bundle = ab;
-                pkg.LocalFilePath = localPath;
-                pkg.Status = VFSStatus.Succeed;
-                pkg.Error = null;
-            }
-            catch (OperationCanceledException)
+        private HandleState CreateImmediateSuccessState(AssetEntry entry, AssetLoadMode mode)
+        {
+            return mode switch
             {
-                pkg.PendingCreateRequest = null;
-                pkg.Status = VFSStatus.Canceled;
-                pkg.Error = "资源包加载已取消。";
-            }
-            catch (Exception ex)
+                AssetLoadMode.SingleAsset => HandleState.CreateImmediateAssetSuccess(entry.LoadedAsset, () => ReleaseAssetRef(entry)),
+                AssetLoadMode.AllSubAssets => HandleState.CreateImmediateSubAssetsSuccess(entry.LoadedSubAssets, () => ReleaseAssetRef(entry)),
+                AssetLoadMode.RawFile => CreateRawHandleState(entry),
+                _ => throw new ArgumentOutOfRangeException(nameof(mode))
+            };
+        }
+
+        private void MarkHandleSucceeded(HandleState state, AssetEntry entry, AssetLoadMode mode)
+        {
+            switch (mode)
             {
-                pkg.PendingCreateRequest = null;
-                pkg.Status = VFSStatus.Failed;
-                pkg.Error = ex.Message;
+                case AssetLoadMode.SingleAsset:
+                    state.MarkAssetSucceeded(entry.LoadedAsset);
+                    break;
+                case AssetLoadMode.AllSubAssets:
+                    state.MarkSubAssetsSucceeded(entry.LoadedSubAssets);
+                    break;
+                case AssetLoadMode.RawFile:
+                    state.MarkRawSucceeded(
+                        entry.RawFilePath,
+                        cache => ReadRawBytesForEntry(entry, cache),
+                        () => ReadRawBytesForEntry(entry, cacheInMemory: true));
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(mode));
             }
-            finally
+        }
+
+        private static string GetDefaultLoadError(VFSAssetInfo info, AssetLoadMode mode)
+        {
+            return mode switch
             {
-                pkg.HasLoadingTask = false;
-                gate.Complete();
-            }
+                AssetLoadMode.RawFile => $"RawFile 加载失败: {info.VfsPath}",
+                AssetLoadMode.AllSubAssets => $"子资产集合加载失败: {info.VfsPath}",
+                _ => $"资产加载失败: {info.VfsPath}"
+            };
         }
 
         private static void DecrementAssetWaiter(AssetEntry entry)
@@ -1310,8 +651,12 @@ namespace Nova.VFS
             if (entry.ActiveWaiterCount > 0)
                 entry.ActiveWaiterCount--;
 
-            if (entry.ActiveWaiterCount <= 0 && entry.IsLoading && entry.LoadCts != null && !entry.LoadCts.IsCancellationRequested)
-                entry.LoadCts.Cancel();
+            if (entry.ActiveWaiterCount <= 0 && entry.IsLoading)
+            {
+                CancellationTokenSource sharedCts = entry.LoadCts;
+                if (sharedCts != null && !sharedCts.IsCancellationRequested)
+                    sharedCts.Cancel();
+            }
         }
 
         // =====================================================================
@@ -1321,7 +666,7 @@ namespace Nova.VFS
         public async UniTask UnloadUnusedAsync(bool unloadUnityUnusedAssets)
         {
             RemoveUnusedAssets();
-            UnloadZeroRefPackages(minIdleSeconds: 0f, currentTime: Time.realtimeSinceStartup);
+            packageStore.UnloadZeroRefPackages(minIdleSeconds: 0f, currentTime: Time.realtimeSinceStartup);
 
             if (unloadUnityUnusedAssets)
                 await Resources.UnloadUnusedAssets();
@@ -1333,24 +678,11 @@ namespace Nova.VFS
                 return;
 
             RemoveUnusedAssets();
-            UnloadZeroRefPackages(IdleUnloadDelaySeconds, currentRealtimeSeconds);
+            packageStore.UnloadZeroRefPackages(IdleUnloadDelaySeconds, currentRealtimeSeconds);
         }
 
         public VFSRuntimeSnapshot CaptureSnapshot(string backendName, VFSPlayMode playMode)
         {
-            var pkgSnapshots = new List<VFSPackageSnapshot>(packages.Count);
-            foreach (PackageEntry pkg in packages.Values)
-            {
-                pkgSnapshots.Add(new VFSPackageSnapshot(
-                    pkg.Info.PackageName,
-                    pkg.Info.PackageType,
-                    pkg.Status,
-                    pkg.RefCount,
-                    pkg.Info.Size,
-                    pkg.Info.IsResident,
-                    pkg.Info.Dependencies));
-            }
-
             var assetSnapshots = new List<VFSAssetSnapshot>(assets.Count);
             foreach (AssetEntry asset in assets.Values)
             {
@@ -1363,21 +695,14 @@ namespace Nova.VFS
                     asset.RefCount));
             }
 
-            var sceneSnapshots = new List<VFSSceneSnapshot>(scenes.Count);
-            for (int i = 0; i < scenes.Count; i++)
-            {
-                SceneEntry s = scenes[i];
-                sceneSnapshots.Add(new VFSSceneSnapshot(s.Info.VfsPath, s.SceneName, s.Info.PackageName, s.Status));
-            }
-
             return new VFSRuntimeSnapshot(
                 isInitialized: !isShutdown,
                 backendName: backendName,
                 playMode: playMode,
                 manifestVersion: manifest.Version,
-                packages: pkgSnapshots,
+                packages: packageStore.CaptureSnapshots(),
                 assets: assetSnapshots,
-                scenes: sceneSnapshots);
+                scenes: sceneLoader.CaptureSnapshots());
         }
 
         public void Shutdown()
@@ -1386,40 +711,19 @@ namespace Nova.VFS
                 return;
 
             isShutdown = true;
-            SceneManager.sceneUnloaded -= OnUnitySceneUnloaded;
 
-            for (int i = scenes.Count - 1; i >= 0; i--)
-                ReleaseSceneEntry(scenes[i]);
-            scenes.Clear();
-
-            assets.Clear();
-            loadedResidentPackages.Clear();
-
-            foreach (PackageEntry pkg in packages.Values)
+            foreach (AssetEntry asset in assets.Values)
             {
-                if (pkg.Bundle != null)
+                CancellationTokenSource sharedCts = asset.LoadCts;
+                if (sharedCts != null && !sharedCts.IsCancellationRequested)
                 {
-                    pkg.Bundle.Unload(true);
-                    pkg.Bundle = null;
+                    try { sharedCts.Cancel(); } catch { }
                 }
-                pkg.LocalFilePath = null;
             }
-            packages.Clear();
-        }
+            assets.Clear();
 
-        private PackageEntry GetOrCreatePackageEntry(VFSPackageInfo info)
-        {
-            if (!packages.TryGetValue(info.PackageName, out PackageEntry entry))
-            {
-                entry = new PackageEntry(info);
-                packages.Add(info.PackageName, entry);
-            }
-            else if ((entry.Status == VFSStatus.Failed || entry.Status == VFSStatus.Canceled) && !entry.HasLoadingTask)
-            {
-                entry.Status = VFSStatus.None;
-                entry.Error = null;
-            }
-            return entry;
+            sceneLoader.Shutdown();
+            packageStore.Shutdown();
         }
 
         private AssetEntry GetOrCreateAssetEntry(VFSAssetInfo info, Type assetType, string subAssetName)
@@ -1455,6 +759,7 @@ namespace Nova.VFS
             else if ((entry.Status == VFSStatus.Failed || entry.Status == VFSStatus.Canceled) && !entry.IsLoading && entry.RefCount <= 0)
             {
                 entry.Status = VFSStatus.None;
+                entry.LoadProgress = 0f;
                 entry.Error = null;
             }
             return entry;
@@ -1482,15 +787,30 @@ namespace Nova.VFS
             return bytes;
         }
 
-        private void AttachHeldPackages(AssetEntry assetEntry, List<PackageEntry> chain)
+        private void AttachHeldPackages(AssetEntry assetEntry, List<VFSPackageEntry> chain)
         {
             if (assetEntry.HeldPackages.Count > 0)
                 return;
 
             for (int i = 0; i < chain.Count; i++)
             {
-                AddPackageRef(chain[i]);
+                packageStore.AddPackageRef(chain[i]);
                 assetEntry.HeldPackages.Add(chain[i]);
+            }
+        }
+
+        private void TransferOrReleasePinnedPackages(AssetEntry assetEntry, List<VFSPackageEntry> pinnedEntries)
+        {
+            if (assetEntry.HeldPackages.Count == 0)
+            {
+                // 直接接管临时钉住的包引用计数，避免重复 AddPackageRef
+                for (int i = 0; i < pinnedEntries.Count; i++)
+                    assetEntry.HeldPackages.Add(pinnedEntries[i]);
+            }
+            else
+            {
+                // 若并发同步路径已先附加 HeldPackages，归还本次临时钉住计数
+                packageStore.ReleasePinnedPackages(pinnedEntries);
             }
         }
 
@@ -1543,52 +863,15 @@ namespace Nova.VFS
             return list.ToArray();
         }
 
-        private void AddPackageRef(PackageEntry pkg)
-        {
-            pkg.RefCount++;
-            pkg.LastZeroRefTime = 0f;
-        }
-
-        private void ReleasePackageRef(PackageEntry pkg)
-        {
-            if (pkg.RefCount > 0)
-                pkg.RefCount--;
-
-            if (pkg.RefCount == 0)
-                pkg.LastZeroRefTime = Time.realtimeSinceStartup;
-        }
-
         private void ReleaseAssetRef(AssetEntry entry)
         {
             if (entry.RefCount > 0)
                 entry.RefCount--;
         }
 
-        private void ReleaseSceneEntry(SceneEntry entry)
-        {
-            if (entry == null || entry.IsReleased)
-                return;
-
-            entry.IsReleased = true;
-            scenes.Remove(entry);
-
-            for (int i = 0; i < entry.HeldPackages.Count; i++)
-                ReleasePackageRef(entry.HeldPackages[i]);
-            entry.HeldPackages.Clear();
-        }
-
-        private void OnUnitySceneUnloaded(Scene unloadedScene)
-        {
-            for (int i = scenes.Count - 1; i >= 0; i--)
-            {
-                if (scenes[i].LoadedScene == unloadedScene)
-                    ReleaseSceneEntry(scenes[i]);
-            }
-        }
-
         private void RemoveUnusedAssets()
         {
-            var toRemove = new List<string>();
+            List<string> toRemove = null;
             foreach (KeyValuePair<string, AssetEntry> kvp in assets)
             {
                 AssetEntry entry = kvp.Value;
@@ -1596,66 +879,28 @@ namespace Nova.VFS
                     continue;
 
                 for (int i = 0; i < entry.HeldPackages.Count; i++)
-                    ReleasePackageRef(entry.HeldPackages[i]);
+                    packageStore.ReleasePackageRef(entry.HeldPackages[i]);
                 entry.HeldPackages.Clear();
                 entry.LoadedAsset = null;
                 entry.LoadedSubAssets = null;
                 entry.RawFilePath = null;
                 entry.CachedRawBytes = null;
+                if (toRemove == null)
+                    toRemove = new List<string>();
                 toRemove.Add(kvp.Key);
             }
 
-            for (int i = 0; i < toRemove.Count; i++)
-                assets.Remove(toRemove[i]);
-        }
-
-        private void UnloadZeroRefPackages(float minIdleSeconds, float currentTime)
-        {
-            var toRemove = new List<string>();
-            foreach (KeyValuePair<string, PackageEntry> kvp in packages)
+            if (toRemove != null)
             {
-                PackageEntry pkg = kvp.Value;
-                if (pkg.Info.IsResident || pkg.RefCount > 0 || pkg.HasLoadingTask || pkg.PendingCreateRequest != null)
-                    continue;
-
-                if (minIdleSeconds > 0f && (currentTime - pkg.LastZeroRefTime) < minIdleSeconds)
-                    continue;
-
-                if (pkg.Bundle != null)
-                {
-                    pkg.Bundle.Unload(true);
-                    pkg.Bundle = null;
-                }
-                pkg.LocalFilePath = null;
-                toRemove.Add(kvp.Key);
+                for (int i = 0; i < toRemove.Count; i++)
+                    assets.Remove(toRemove[i]);
             }
-
-            for (int i = 0; i < toRemove.Count; i++)
-                packages.Remove(toRemove[i]);
         }
 
         private static RawAssetHandle FailedRawSync(string error)
         {
             HandleState state = HandleState.CreateImmediateFailure(error);
             return new RawAssetHandle(state, state.Generation);
-        }
-
-        private static AsyncRawAssetHandle FailedRawAsync(string error)
-        {
-            HandleState state = HandleState.CreateImmediateFailure(error);
-            return new AsyncRawAssetHandle(state, state.Generation);
-        }
-
-        private static SceneHandle FailedSceneSync(string error)
-        {
-            HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
-            return new SceneHandle(state, state.Generation);
-        }
-
-        private static AsyncSceneHandle FailedSceneAsync(string error)
-        {
-            HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
-            return new AsyncSceneHandle(state, state.Generation);
         }
     }
 }

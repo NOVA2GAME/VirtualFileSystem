@@ -25,6 +25,11 @@ namespace Nova.VFS.Editor
         private static readonly HashSet<string> KnownDiskFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, List<VFSTreeNode>> NodesByGuid =
             new Dictionary<string, List<VFSTreeNode>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> TrackedUnityPaths =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> TrackedFolderGuids =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly List<string> ReferenceFolderPrefixes = new List<string>();
         internal static bool SuppressNextPostprocessReload { get; set; }
 
         public static VFSTreeNode Root
@@ -580,23 +585,87 @@ namespace Nova.VFS.Editor
             return defaultDisk;
         }
 
+        /// <summary>
+        /// 快速判断一批发生变动的 Unity 资产路径是否与当前已加载的 VFS 虚拟磁盘树有关（命中已追踪路径/GUID 或任意 ReferenceFolder 前缀/祖先目录）。
+        /// 供 VFSAssetSyncPostprocessor 过滤大工程中的无关资源变更，避免全量重扫。
+        /// </summary>
+        public static bool IsAnyAssetPathRelevant(IReadOnlyCollection<string> changedAssetPaths)
+        {
+            if (cachedRoot == null || changedAssetPaths == null || changedAssetPaths.Count == 0)
+                return false;
+
+            foreach (string rawPath in changedAssetPaths)
+            {
+                if (string.IsNullOrEmpty(rawPath))
+                    continue;
+
+                string normalized = VFSUtility.NormalizeUnityPath(rawPath).TrimEnd('/');
+                if (string.IsNullOrEmpty(normalized))
+                    continue;
+
+                if (TrackedUnityPaths.Contains(normalized))
+                    return true;
+
+                string guid = AssetDatabase.AssetPathToGUID(normalized);
+                if (!string.IsNullOrEmpty(guid) &&
+                    (NodesByGuid.ContainsKey(guid) || TrackedFolderGuids.Contains(guid)))
+                {
+                    return true;
+                }
+
+                string asDirPrefix = normalized + "/";
+                for (int i = 0; i < ReferenceFolderPrefixes.Count; i++)
+                {
+                    string refPrefix = ReferenceFolderPrefixes[i];
+                    // 变更发生在 ReferenceFolder 内部，或变更路径本身就是某 ReferenceFolder 的祖先目录（如父目录改名/移动/删除）
+                    if (normalized.StartsWith(refPrefix, StringComparison.OrdinalIgnoreCase) ||
+                        refPrefix.StartsWith(asDirPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
         private static void RebuildGuidIndex(VFSTreeNode root)
         {
             NodesByGuid.Clear();
+            TrackedUnityPaths.Clear();
+            TrackedFolderGuids.Clear();
+            ReferenceFolderPrefixes.Clear();
             if (root != null)
                 IndexNodeRecursive(root);
         }
 
         private static void IndexNodeRecursive(VFSTreeNode node)
         {
-            if (node.IsLeafAsset && !string.IsNullOrEmpty(node.Guid))
+            if (node.NodeType == VFSNodeType.ReferenceFolder)
             {
-                if (!NodesByGuid.TryGetValue(node.Guid, out List<VFSTreeNode> list))
+                if (!string.IsNullOrEmpty(node.Guid))
+                    TrackedFolderGuids.Add(node.Guid);
+                if (!string.IsNullOrEmpty(node.UnityAssetPath))
                 {
-                    list = new List<VFSTreeNode>();
-                    NodesByGuid.Add(node.Guid, list);
+                    string normalizedFolder = VFSUtility.NormalizeUnityPath(node.UnityAssetPath).TrimEnd('/');
+                    TrackedUnityPaths.Add(normalizedFolder);
+                    ReferenceFolderPrefixes.Add(normalizedFolder + "/");
                 }
-                list.Add(node);
+            }
+            else if (node.IsLeafAsset)
+            {
+                if (!string.IsNullOrEmpty(node.Guid))
+                {
+                    if (!NodesByGuid.TryGetValue(node.Guid, out List<VFSTreeNode> list))
+                    {
+                        list = new List<VFSTreeNode>();
+                        NodesByGuid.Add(node.Guid, list);
+                    }
+                    list.Add(node);
+                }
+
+                if (!string.IsNullOrEmpty(node.UnityAssetPath))
+                    TrackedUnityPaths.Add(VFSUtility.NormalizeUnityPath(node.UnityAssetPath).TrimEnd('/'));
             }
 
             for (int i = 0; i < node.Children.Count; i++)

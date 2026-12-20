@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using UnityEditor;
 using UnityEngine;
@@ -14,10 +15,35 @@ namespace Nova.VFS.Editor
         // ==================== 编辑器配置目录（受 SVN 管理） ====================
         public const string ConfigDirectoryAssetPath = "Assets/VFS";
         public const string DefaultDiskName = "Default";
+        /// <summary>SBP 自动生成的 link.xml 同步到 Assets/ 下的默认路径（供 IL2CPP Managed Code Stripping 读取）。</summary>
+        public const string GeneratedLinkXmlAssetPath = "Assets/VFS/Generated/link.xml";
 
         // ==================== 构建输出目录常量 ====================
         public const string BuildOutputRootFolderName = "VFSBuild";
         public const string BundleCacheFolderName = "_BundleCache";
+
+        // ==================== 平台映射 ====================
+        public static VFSPlatform MapBuildTargetToPlatform(BuildTarget buildTarget)
+        {
+            switch (buildTarget)
+            {
+                case BuildTarget.StandaloneWindows:
+                case BuildTarget.StandaloneWindows64:
+                    return VFSPlatform.Windows;
+                case BuildTarget.Android:
+                    return VFSPlatform.Android;
+                case BuildTarget.iOS:
+                    return VFSPlatform.iOS;
+                case BuildTarget.WebGL:
+                    return VFSPlatform.WebGL;
+                case BuildTarget.StandaloneOSX:
+                    return VFSPlatform.macOS;
+                case BuildTarget.StandaloneLinux64:
+                    return VFSPlatform.Linux;
+                default:
+                    throw new NotSupportedException($"不支持的构建目标平台: {buildTarget}");
+            }
+        }
 
         // ==================== 当前应用版本（原样采用 PlayerSettings.bundleVersion） ====================
         public static string CurrentAppVersion => VFSVersion.NormalizeAppVersion(PlayerSettings.bundleVersion);
@@ -35,16 +61,19 @@ namespace Nova.VFS.Editor
         public static string GetDiskXmlFullPath(string fileName) =>
             Path.Combine(ConfigDirectoryFullPath, fileName);
 
+        public static string GeneratedLinkXmlFullPath =>
+            Path.Combine(ProjectRootPath, GeneratedLinkXmlAssetPath.Replace('/', Path.DirectorySeparatorChar));
+
         // ==================== 构建产物完整路径（VFSBuild/{Platform}/{AppVersion}） ====================
         /// <summary>仅用于自动化测试重定向构建输出目录，避免污染开发者的手工构建仓库。</summary>
         public static string TestBuildOutputDirectoryOverride { get; set; }
 
-        public static string BuildPlatformRootDirectory =>
+        public static string GetBuildPlatformRootDirectory(VFSPlatform platform) =>
             !string.IsNullOrEmpty(TestBuildOutputDirectoryOverride)
                 ? TestBuildOutputDirectoryOverride
-                : Path.Combine(ProjectRootPath, BuildOutputRootFolderName, VFSPaths.PlatformFolderName);
+                : Path.Combine(ProjectRootPath, BuildOutputRootFolderName, VFSPaths.GetPlatformFolderName(platform));
 
-        public static string GetBuildOutputDirectory(string appVersion)
+        public static string GetBuildOutputDirectory(VFSPlatform platform, string appVersion)
         {
             if (!string.IsNullOrEmpty(TestBuildOutputDirectoryOverride))
                 return TestBuildOutputDirectoryOverride;
@@ -52,59 +81,36 @@ namespace Nova.VFS.Editor
             string normalized = string.IsNullOrWhiteSpace(appVersion)
                 ? CurrentAppVersion
                 : VFSVersion.NormalizeAppVersion(appVersion);
-            return Path.Combine(BuildPlatformRootDirectory, normalized);
+            return Path.Combine(GetBuildPlatformRootDirectory(platform), normalized);
         }
 
-        public static string BuildOutputDirectory => GetBuildOutputDirectory(CurrentAppVersion);
-
-        public static string BuildBundleCacheDirectory =>
+        public static string GetBuildBundleCacheDirectory(VFSPlatform platform) =>
             !string.IsNullOrEmpty(TestBuildOutputDirectoryOverride)
                 ? Path.Combine(TestBuildOutputDirectoryOverride, BundleCacheFolderName)
-                : Path.Combine(ProjectRootPath, BuildOutputRootFolderName, BundleCacheFolderName, VFSPaths.PlatformFolderName);
+                : Path.Combine(ProjectRootPath, BuildOutputRootFolderName, BundleCacheFolderName, VFSPaths.GetPlatformFolderName(platform));
 
-        public static string GetBuildLatestVersionFilePath(string appVersion) =>
-            Path.Combine(GetBuildOutputDirectory(appVersion), VFSPaths.RemoteVersionFileName);
+        public static string GetBuildLatestVersionFilePath(VFSPlatform platform, string appVersion) =>
+            Path.Combine(GetBuildOutputDirectory(platform, appVersion), VFSPaths.RemoteVersionFileName);
 
-        public static string BuildLatestVersionFilePath => GetBuildLatestVersionFilePath(CurrentAppVersion);
+        public static string GetBuildManifestsRootDirectory(VFSPlatform platform, string appVersion) =>
+            Path.Combine(GetBuildOutputDirectory(platform, appVersion), VFSPaths.ManifestFolderName);
 
-        public static string GetBuildManifestsRootDirectory(string appVersion) =>
-            Path.Combine(GetBuildOutputDirectory(appVersion), VFSPaths.ManifestFolderName);
+        public static string GetBuildManifestDirectory(VFSPlatform platform, string appVersion, string resVersion) =>
+            Path.Combine(GetBuildManifestsRootDirectory(platform, appVersion), resVersion);
 
-        public static string BuildManifestsRootDirectory => GetBuildManifestsRootDirectory(CurrentAppVersion);
+        public static string GetBuildManifestBinaryPath(VFSPlatform platform, string appVersion, string resVersion) =>
+            Path.Combine(GetBuildManifestDirectory(platform, appVersion, resVersion), VFSPaths.ManifestBinaryFileName);
 
-        public static string GetBuildManifestDirectory(string appVersion, string resVersion) =>
-            Path.Combine(GetBuildManifestsRootDirectory(appVersion), resVersion);
+        public static string GetBuildManifestHashPath(VFSPlatform platform, string appVersion, string resVersion) =>
+            Path.Combine(GetBuildManifestDirectory(platform, appVersion, resVersion), VFSPaths.ManifestHashFileName);
 
-        public static string GetBuildManifestDirectory(string resVersion) =>
-            GetBuildManifestDirectory(CurrentAppVersion, resVersion);
+        public static string GetBuildManifestXmlReportPath(VFSPlatform platform, string appVersion, string resVersion) =>
+            Path.Combine(GetBuildManifestDirectory(platform, appVersion, resVersion), VFSPaths.ManifestXmlReportFileName);
 
-        public static string GetBuildManifestBinaryPath(string appVersion, string resVersion) =>
-            Path.Combine(GetBuildManifestDirectory(appVersion, resVersion), VFSPaths.ManifestBinaryFileName);
+        public static string GetBuildPackagesDirectory(VFSPlatform platform, string appVersion) =>
+            Path.Combine(GetBuildOutputDirectory(platform, appVersion), VFSPaths.PackagesFolderName);
 
-        public static string GetBuildManifestBinaryPath(string resVersion) =>
-            GetBuildManifestBinaryPath(CurrentAppVersion, resVersion);
-
-        public static string GetBuildManifestHashPath(string appVersion, string resVersion) =>
-            Path.Combine(GetBuildManifestDirectory(appVersion, resVersion), VFSPaths.ManifestHashFileName);
-
-        public static string GetBuildManifestHashPath(string resVersion) =>
-            GetBuildManifestHashPath(CurrentAppVersion, resVersion);
-
-        public static string GetBuildManifestXmlReportPath(string appVersion, string resVersion) =>
-            Path.Combine(GetBuildManifestDirectory(appVersion, resVersion), VFSPaths.ManifestXmlReportFileName);
-
-        public static string GetBuildManifestXmlReportPath(string resVersion) =>
-            GetBuildManifestXmlReportPath(CurrentAppVersion, resVersion);
-
-        public static string GetBuildPackagesDirectory(string appVersion) =>
-            Path.Combine(GetBuildOutputDirectory(appVersion), VFSPaths.PackagesFolderName);
-
-        public static string BuildPackagesDirectory => GetBuildPackagesDirectory(CurrentAppVersion);
-
-        public static string GetBuildPackagePath(string appVersion, string packageFileName) =>
-            Path.Combine(GetBuildPackagesDirectory(appVersion), packageFileName);
-
-        public static string GetBuildPackagePath(string packageFileName) =>
-            GetBuildPackagePath(CurrentAppVersion, packageFileName);
+        public static string GetBuildPackagePath(VFSPlatform platform, string appVersion, string packageFileName) =>
+            Path.Combine(GetBuildPackagesDirectory(platform, appVersion), packageFileName);
     }
 }

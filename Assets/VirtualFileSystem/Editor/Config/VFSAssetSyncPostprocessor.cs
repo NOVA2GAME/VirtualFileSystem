@@ -1,16 +1,19 @@
 using System;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
 
 namespace Nova.VFS.Editor
 {
     /// <summary>
-    /// 监听 Unity 资产导入/删除/移动事件，延迟合并刷新打开中的 VFSBrowser。
+    /// 监听 Unity 资产导入/删除/移动事件，按路径相关性过滤后延迟合并刷新打开中的 VFSBrowser。
     /// </summary>
     internal sealed class VFSAssetSyncPostprocessor : AssetPostprocessor
     {
         private static bool refreshScheduled;
         private static bool reloadConfigFiles;
+        private static readonly HashSet<string> PendingChangedPaths =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static void OnPostprocessAllAssets(
             string[] importedAssets,
@@ -29,6 +32,11 @@ namespace Nova.VFS.Editor
 
             VFSTreeView.InvalidateSubAssetCache(importedAssets, deletedAssets, movedAssets, movedFromAssetPaths);
 
+            CollectPaths(importedAssets);
+            CollectPaths(deletedAssets);
+            CollectPaths(movedAssets);
+            CollectPaths(movedFromAssetPaths);
+
             if (ContainsVfsConfigPath(importedAssets) ||
                 ContainsVfsConfigPath(deletedAssets) ||
                 ContainsVfsConfigPath(movedAssets) ||
@@ -44,6 +52,15 @@ namespace Nova.VFS.Editor
             EditorApplication.delayCall += ExecuteDelayedRefresh;
         }
 
+        private static void CollectPaths(string[] paths)
+        {
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(paths[i]))
+                    PendingChangedPaths.Add(paths[i]);
+            }
+        }
+
         private static void ExecuteDelayedRefresh()
         {
             refreshScheduled = false;
@@ -52,6 +69,7 @@ namespace Nova.VFS.Editor
 
             if (shouldReload)
             {
+                PendingChangedPaths.Clear();
                 if (VFSDiskStore.SuppressNextPostprocessReload)
                 {
                     VFSDiskStore.SuppressNextPostprocessReload = false;
@@ -63,6 +81,11 @@ namespace Nova.VFS.Editor
             }
             else
             {
+                bool relevant = VFSDiskStore.IsAnyAssetPathRelevant(PendingChangedPaths);
+                PendingChangedPaths.Clear();
+                if (!relevant)
+                    return;
+
                 VFSDiskStore.SyncWithAssetDatabase();
             }
 
@@ -77,7 +100,12 @@ namespace Nova.VFS.Editor
             for (int i = 0; i < paths.Length; i++)
             {
                 string normalized = VFSUtility.NormalizeUnityPath(paths[i]);
-                if (normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (!normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // 仅监听顶层 Assets/VFS/*.xml 虚拟磁盘配置，忽略 Assets/VFS/Generated/link.xml 等生成物
+                string relative = normalized.Substring(prefix.Length);
+                if (relative.IndexOf('/') < 0 && relative.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
                     return true;
             }
             return false;

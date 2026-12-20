@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.0.0-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.1.0-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -65,10 +65,10 @@
 ## 核心特性
 
 - **傻瓜式虚拟目录树配置**：通过 `VFSBrowser` 拖拽资产或挂载物理目录（自动同步增删改移），每个虚拟磁盘独立保存为极简扁平 XML（仅存 `Guid`），支持多路径映射同一资产（零冗余打包）、子资产展开预览与单文件三态 `RawMode`（`Asset` / `RawOnly` / `Asset + Raw`）。
-- **零配置自动分包与依赖分析**：基于 `Scriptable Build Pipeline (SBP)` 自动区分 `AssetBundle` / `SceneBundle` / `RawFile`；内置 `2MB` 共享大包独立、`512KB` 纯叶子 8 桶确定性哈希、Tarjan 资产真环合并、Bundle 级 DAG 自动破环、内置/自定义 Shader 与 MonoScript 常驻分离，以及首包强引用审计。
-- **全链路同构的业务自主版本控制**：构建仓库、远端 HTTP、随包目录（`StreamingAssets`）、持久化目录（`AssetFiles`）与导出包采用 **100% 同一套目录结构**（`version.txt + Manifest/<ResVersion>/ + Packages/*.pkg`）；支持跨全应用版本历史排序、全量/差量文件夹与 `.zip` 导出、删除版本自动回收孤儿 `.pkg`，以及修改 `version.txt` 秒级前进/回退。
-- **一份产物，三种运行模式自由切换**：启动时通过 `VFSInitOptions` 自由选择 `Standalone`（纯离线）、`WeakOnline`（启动全量热更 + 运行期离线）或 `Online`（强一致 + 预下载 / 边玩边下）；初始化绝不擅自删除本地旧包，清理时机完全交由业务掌控。
-- **现代异步 API 与自适应断点续传**：基于 `UniTask` 实现同步/异步句柄编译期彻底分离、同帧同步接管在途异步加载、预制体手动/托管双路径（激活态原生误克隆自愈）、原生 `AllowSceneActivation` 场景加载与 `sceneUnloaded` 自动回收；HTTP 下载默认 206 Range 分块续传，遇非 Range 服务端自动降级低内存流式写盘，并具备策略 X 跨上游共享包保护与 Windows 杀毒软件短暂锁文件重试。
+- **零配置自动分包与依赖分析**：基于 `Scriptable Build Pipeline (SBP)` 自动区分 `AssetBundle` / `SceneBundle` / `RawFile`；默认 `2MB` 共享大包独立、`512KB` 纯叶子 8 桶确定性哈希（支持通过 `VFSBuildPipeline.SetGroupingOptions` 调整参数）、Tarjan 资产真环合并、SCC 原子级 Bundle 破环与终态 DAG 强校验、内置/自定义 Shader 与 MonoScript 常驻分离、SBP `link.xml` 自动同步至 `Assets/VFS/Generated/link.xml`，以及首包强引用审计。
+- **全链路同构的业务自主版本控制**：构建仓库、远端 HTTP、随包目录（`StreamingAssets`）、持久化目录（`AssetFiles`）与导出包采用 **100% 同一套目录结构**（`version.txt + Manifest/<ResVersion>/ + Packages/*.pkg`）；支持跨全应用版本历史排序、全量/差量文件夹与 `.zip` 导出、删除版本 Fail-Closed 孤儿 `.pkg` 回收，以及修改 `version.txt` 秒级前进/回退。
+- **一份产物，三种运行模式自由切换**：启动时通过 `VFSInitOptions` 自由选择 `Standalone`（纯离线）、`WeakOnline`（启动全量热更与完整性校验 + 运行期离线）或 `Online`（强一致 + 预下载 / 边玩边下，不覆写离线 `version.txt` 指针）；初始化绝不擅自删除本地旧包，清理时机完全交由业务掌控。
+- **现代异步 API 与自适应断点续传**：基于 `UniTask` 实现同步/异步句柄编译期彻底分离、同帧同步接管在途异步加载、预制体手动/托管双路径（激活态原生误克隆自愈并输出告警）、原生 `AllowSceneActivation` 场景加载与 `sceneUnloaded` 自动回收、空闲零引用包内置自动卸载（`IdleUnloadDelaySeconds`）；HTTP 下载默认 206 Range 分块续传，遇非 Range 服务端 `200` 大包即刻中止内存探测并降级低内存流式写盘，具备策略 X 跨上游共享包保护、暂停时长扣减速率与 Windows 杀毒软件短暂锁文件重试。
 - **双后端调试与游戏内零开销监控**：编辑器内一键切换 `AssetDatabase` 模拟与真实 AB/远端后端；内置纯 IMGUI 的游戏内 `VFSRuntimeMonitor`（`F9` 唤起，隐藏态零 `OnGUI` 开销）。
 
 ---
@@ -86,11 +86,11 @@ flowchart TD
     Backend -->|"Player / Editor 真实 AB"| RtBack["RuntimeBundleBackend"]
 
     RtBack --> Init["VFSInitializer (Standalone / WeakOnline / Online)"]
-    RtBack --> ResMgr["VFSResourceManager (引用计数 / 同步接管 / 场景自动回收)"]
+    RtBack --> ResMgr["VFSResourceManager (资产缓存 / VFSPackageStore / VFSSceneLoader)"]
     RtBack --> DlMgr["VFSDownloadManager (策略 X 消费者计数 / 暂停恢复)"]
 
-    Init --> Manifest["VFSManifest (v3 二进制清单 + 双表 O1 索引)"]
-    Init --> Storage["IFileStorage / WindowsFileStorage (AssetFiles > StreamingAssets)"]
+    Init --> Manifest["VFSManifest (v1 二进制清单 + 双表 O1 索引)"]
+    Init --> Storage["IFileStorage / WindowsFileStorage (AssetFiles > StreamingAssets, 校验缓存)"]
     Init --> Remote["IRemoteFileSource / HttpRemoteFileSource (Range 206 / 流式 200)"]
 
     ResMgr --> Storage
@@ -138,7 +138,7 @@ https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSyste
 如需锁定特定版本标签、分支或提交，在末尾追加 `#<tag-or-branch>`：
 
 ```text
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.0.0
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.0
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -148,7 +148,7 @@ https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSyste
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.0.0"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.0"
   }
 }
 ```
@@ -239,8 +239,8 @@ public class GameBoot : MonoBehaviour
 | 模式 | 启动联网 | 运行期下载 | 断网 / 失败行为 | 适用场景 |
 | --- | :---: | :---: | --- | --- |
 | `Standalone` | 不联网 | 禁止 | `AssetFiles` 优先；版本不匹配/缺包时安全回退 `StreamingAssets` | 纯单机 / 内网离线 / U 盘拷贝更新 |
-| `WeakOnline` | 尝试全量热更 | 禁止（进入后纯离线） | 断网、报错或用户跳过均安全回退本地旧版（`IsFallbackOffline == true`）并保留断点 | 弱网客户端、支持“跳过更新进旧版” |
-| `Online` | 必须拉取最新清单 | 允许（预下载 + 边玩边下） | 失败直接抛异常，绝不静默降级 | 强一致网游、大包体按需边玩边下 |
+| `WeakOnline` | 尝试全量热更 | 禁止（进入后纯离线） | 提交前校验未认证持久化包完整度；断网、报错或用户跳过均安全回退本地完整旧版（`IsFallbackOffline == true`）并保留断点 | 弱网客户端、支持“跳过更新进旧版” |
+| `Online` | 必须拉取最新清单 | 允许（预下载 + 边玩边下） | 仅缓存远端清单不覆写离线 `version.txt`；失败直接抛异常，绝不静默降级 | 强一致网游、大包体按需边玩边下 |
 
 > [!NOTE]
 > **旧包清理策略**：无论以哪种模式启动，初始化与热更阶段**均不默认自动删除本地旧包与旧清单**（确保同版本多模式混切启动或离线回退不被破坏）。业务可在合适时机主动调用 `await VirtualFileSystem.ClearUnusedCacheAsync()` 回收空间。
@@ -411,8 +411,9 @@ public class VFSUsageExamples : MonoBehaviour
 
 | 项目 | 说明与建议 |
 | --- | --- |
-| **未激活态原生克隆边界** | 对处于未激活态（`activeInHierarchy == false`）的 VFS 托管实例调用 Unity 原生 `Object.Instantiate(go)` 时，Unity 不会立即触发 `Awake()` 补领引用；若原体销毁并执行 `UnloadUnusedAsync()` 后再激活克隆体，克隆体将失去资源依赖。对象池或需克隆场景请使用路径 B（`LoadAsset` 持有模板），或统一调用 `VirtualFileSystem.Instantiate`。 |
+| **未激活态原生克隆边界** | 对处于未激活态（`activeInHierarchy == false`）的 VFS 托管实例调用 Unity 原生 `Object.Instantiate(go)` 时，Unity 不会立即触发 `Awake()` 补领引用；若原体销毁并执行 `UnloadUnusedAsync()` 后再激活克隆体，克隆体将失去资源依赖。激活态误克隆会触发自愈并打印 `Debug.LogWarning`。对象池或需克隆场景请使用路径 B（`LoadAsset` 持有模板），或统一调用 `VirtualFileSystem.Instantiate`。 |
 | **同步加载边界** | 同步加载 API（`LoadAsset` / `LoadRawFile` / `LoadScene` / `Instantiate`）仅读取本地已就绪资源（支持同帧同步接管在途本地异步请求）；在 `Online` 模式下若目标包尚未下载到本地，同步调用会静默返回 `Failed`（不阻塞主线程），请改用对应 `*Async` 接口或先用 `IsLocallyReady` 检查。 |
+| **IL2CPP 代码裁剪 (`link.xml`)** | SBP 构建时会自动将生成的 `link.xml` 同步至 `Assets/VFS/Generated/link.xml`（内容未变不覆写磁盘），供 Unity IL2CPP Managed Code Stripping 直接读取。 |
 | **Shader 变体覆盖** | 框架会自动收集项目依赖的自定义 `.shader` / `.shadergraph` / `.compute` / `.shadervariants` 并打入 `vfs_custom_shaders` 常驻包；如项目使用了运行期动态切换材质关键字，建议将对应 `ShaderVariantCollection` 加入 VFS 并保持 `WarmUpShaderVariants = true`。 |
 | **跨平台规划** | 当前版本已完成 Windows PC 全链路与真机验证，并预置了 `VFSPlatform` 枚举、异步随包清单接口与 WebGL 同步拦截；Android / iOS / macOS / Linux / WebGL 存储适配层将按需后续补齐。 |
 

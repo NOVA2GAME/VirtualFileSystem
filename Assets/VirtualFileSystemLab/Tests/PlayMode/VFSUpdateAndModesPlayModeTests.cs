@@ -565,6 +565,294 @@ namespace Nova.VFS.Tests.PlayMode
                 CollectionAssert.AreEqual(forwardBytes, h3.ReadAllBytes());
         });
 
+        [UnityTest]
+        public IEnumerator Online_PartialUpdateDoesNotOverwriteVersionPointer_OfflineWeakOnlineStillBootsCompleteV2() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-4 回归：随包 v1（完整），持久化 v2（完整），远端发布含新包的 v3。
+            // Online 启动拉取 v3 但未下载新包即退出 -> 断网切 WeakOnline 启动必须命中完整持久化 v2（而非退回 v1）；
+            // 即使随包为空也不应无法启动；后续恢复网络 WeakOnline 补齐 v3 后才推进 version.txt 至 v3。
+            byte[] v1Data = CreateDeterministicBytes(12 * 1024, 1);
+            byte[] v2Data = CreateDeterministicBytes(14 * 1024, 2);
+            byte[] v3NewData = CreateDeterministicBytes(16 * 1024, 3);
+
+            WriteLocalPackageSet(buildInDir, "v1", new[] { ("pkg_a", "Data/A", "guid_a", v1Data) });
+            WriteLocalPackageSet(persistentDir, "v2", new[] { ("pkg_a", "Data/A", "guid_a", v2Data) });
+            WriteRemoteRelease(remoteDir, "v3", new[]
+            {
+                ("pkg_a", "Data/A", "guid_a", v2Data),
+                ("pkg_new", "Data/New", "guid_new", v3NewData)
+            });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+
+                // 1. Online 模式启动拉取 v3，但不下载 pkg_new 直接退出
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v3", VirtualFileSystem.CurrentManifestVersion);
+                Assert.IsFalse(VirtualFileSystem.IsLocallyReady("Data/New"));
+                Assert.AreEqual("v2", File.ReadAllText(VFSPaths.PersistentVersionFilePath, Encoding.UTF8).Trim(),
+                    "Online 模式仅缓存清单，绝不应提前覆写离线 version.txt 指针。");
+                VirtualFileSystem.Shutdown();
+
+                // 2. 次日断网，使用 WeakOnline 启动 -> 必须保留并启动完整的持久化 v2，而非退回 v1
+                server.SimulateOffline = true;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v2", VirtualFileSystem.CurrentManifestVersion, "断网 WeakOnline 应回退到本地完整的持久化 v2，而非跳过 v2 回退 v1。");
+                Assert.IsTrue(VirtualFileSystem.IsFallbackOffline);
+                using (RawAssetHandle hV2 = VirtualFileSystem.LoadRawFile("Data/A"))
+                {
+                    Assert.IsTrue(hV2.IsSucceed, hV2.Error);
+                    CollectionAssert.AreEqual(v2Data, hV2.ReadAllBytes());
+                }
+                VirtualFileSystem.Shutdown();
+
+                // 3. 恢复网络后 WeakOnline 全量更新完成，version.txt 原子推进到 v3
+                server.SimulateOffline = false;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v3", VirtualFileSystem.CurrentManifestVersion);
+                Assert.IsFalse(VirtualFileSystem.IsFallbackOffline);
+                Assert.AreEqual("v3", File.ReadAllText(VFSPaths.PersistentVersionFilePath, Encoding.UTF8).Trim());
+                using (RawAssetHandle hNew = VirtualFileSystem.LoadRawFile("Data/New"))
+                {
+                    Assert.IsTrue(hNew.IsSucceed, hNew.Error);
+                    CollectionAssert.AreEqual(v3NewData, hNew.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator WeakOnline_SameLengthCorruptedPersistentPackage_IsRepairedBeforeCommit_AndTracksMtime() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-5 回归：持久化目录存在“长度正确但内容损坏”的包且无随包副本。
+            // 1) 未入 verified_packages.txt 时 WeakOnline 启动必须校验出损坏并重新下载，绝不跳过并带坏包进离线运行期；
+            // 2) 入缓存后若被外部同长度篡改（修改时间变化），下次 WeakOnline 启动同样必须检出并修复。
+            byte[] v1Data = CreateDeterministicBytes(12 * 1024, 1);
+            byte[] v2GoodData = CreateDeterministicBytes(16 * 1024, 9);
+            byte[] corruptedSameLen = new byte[v2GoodData.Length]; // 全零损坏字节，长度与 v2GoodData 完全一致
+
+            WriteLocalPackageSet(buildInDir, "1.0.0", new[] { ("pkg_a", "Data/A", "guid_a", v1Data) });
+            VFSManifest v2Remote = WriteRemoteRelease(remoteDir, "1.1.0", new[]
+            {
+                ("pkg_a", "Data/A", "guid_a", v1Data),
+                ("pkg_x", "Data/X", "guid_x", v2GoodData)
+            });
+
+            string persistentPkgX = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, v2Remote.Packages[1].FileName);
+            Directory.CreateDirectory(Path.GetDirectoryName(persistentPkgX));
+            File.WriteAllBytes(persistentPkgX, corruptedSameLen);
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+                int pendingCountSeen = -1;
+
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote,
+                    OnWeakOnlineUpdateAsync = async dl =>
+                    {
+                        pendingCountSeen = dl.PendingPackageCount;
+                        dl.Start();
+                        await dl;
+                    }
+                });
+
+                Assert.AreEqual(1, pendingCountSeen, "同长度损坏包必须在 WeakOnline 提交前被检出并纳入待下载列表。");
+                Assert.AreEqual("1.1.0", VirtualFileSystem.CurrentManifestVersion);
+                using (RawAssetHandle h1 = VirtualFileSystem.LoadRawFile("Data/X"))
+                {
+                    Assert.IsTrue(h1.IsSucceed, h1.Error);
+                    CollectionAssert.AreEqual(v2GoodData, h1.ReadAllBytes());
+                }
+                VirtualFileSystem.Shutdown();
+
+                // 模拟该包已入 verified_packages.txt 后在磁盘上被同长度篡改（mtime 变化）
+                File.WriteAllBytes(persistentPkgX, corruptedSameLen);
+                File.SetLastWriteTimeUtc(persistentPkgX, File.GetLastWriteTimeUtc(persistentPkgX).AddSeconds(5));
+
+                int pendingCountSecondBoot = -1;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote,
+                    OnWeakOnlineUpdateAsync = async dl =>
+                    {
+                        pendingCountSecondBoot = dl.PendingPackageCount;
+                        dl.Start();
+                        await dl;
+                    }
+                });
+
+                Assert.AreEqual(1, pendingCountSecondBoot, "修改时间变化后的同长度损坏包必须失效缓存并被重新修复。");
+                using (RawAssetHandle h2 = VirtualFileSystem.LoadRawFile("Data/X"))
+                {
+                    Assert.IsTrue(h2.IsSucceed, h2.Error);
+                    CollectionAssert.AreEqual(v2GoodData, h2.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator Standalone_SyncLoadCorruptedPersistentPackage_FallsBackToBuildInCopy() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-7 回归：持久化目录存在同长度损坏包、随包目录存在完好副本时，同步加载必须与异步路径一致自动回退随包副本。
+            byte[] goodData = CreateDeterministicBytes(16 * 1024, 42);
+            VFSManifest v1 = WriteLocalPackageSet(buildInDir, "1.0.0", new[] { ("pkg_a", "Data/A", "guid_a", goodData) });
+
+            string persistentPkgA = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, v1.Packages[0].FileName);
+            Directory.CreateDirectory(Path.GetDirectoryName(persistentPkgA));
+            File.WriteAllBytes(persistentPkgA, new byte[goodData.Length]); // 同长度全零损坏
+
+            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            using (RawAssetHandle h = VirtualFileSystem.LoadRawFile("Data/A"))
+            {
+                Assert.IsTrue(h.IsSucceed, $"同步加载持久化坏包应自动回退随包副本: {h.Error}");
+                CollectionAssert.AreEqual(goodData, h.ReadAllBytes());
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator HttpRemoteSource_NonRange200LargePackage_AbortsRangeProbeAndFallsBackToStreaming() => UniTask.ToCoroutine(async () =>
+        {
+            // P2-12 回归：服务端不支持 Range、忽略 Range 头直接返回 HTTP 200 且包体大于单块 chunkSizeBytes 时，
+            // BoundedRangeDownloadHandler 应立即中止内存型探测并无缝降级为 DownloadHandlerFile 流式写盘，避免整包吃进内存导致 OOM。
+            byte[] largeBytes = CreateDeterministicBytes(128 * 1024, 91);
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            WriteRemoteRelease(remoteDir, "2.0.0", new[]
+            {
+                ("pkg_big200", "Data/Big200", "guid_big200", largeBytes)
+            });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir) { SupportRange = false, PerChunkDelayMs = 15 })
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 1);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                using (AsyncRawAssetHandle h = VirtualFileSystem.LoadRawFileAsync("Data/Big200"))
+                {
+                    await h;
+                    Assert.IsTrue(h.IsSucceed, $"非 Range 200 大包降级流式下载应成功: {h.Error}");
+                    Assert.IsFalse(remote.SupportsRangeResume, "探测到 HTTP 200 整包响应后应标记自动降级为流式下载。");
+                    CollectionAssert.AreEqual(largeBytes, h.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadHandle_PauseDurationExcludedFromSpeedCalculation() => UniTask.ToCoroutine(async () =>
+        {
+            // P2-12 回归：长时间 Pause() 后再 Resume()，SpeedBytesPerSecond 应扣除暂停耗时，且完成后速度保持冻结不衰减。
+            byte[] dataA = CreateDeterministicBytes(64 * 1024, 51);
+            byte[] dataB = CreateDeterministicBytes(64 * 1024, 52);
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            WriteRemoteRelease(remoteDir, "2.0.0", new[]
+            {
+                ("pkg_spd_a", "Data/SpdA", "guid_spd_a", dataA),
+                ("pkg_spd_b", "Data/SpdB", "guid_spd_b", dataB)
+            });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir) { SupportRange = true, PerChunkDelayMs = 25 })
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, maxConcurrentDownloads: 1, chunkSizeBytes: 16 * 1024, maxRetries: 1);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                VFSDownloadHandle dl = VirtualFileSystem.CreateDownload(new[] { "Data/SpdA", "Data/SpdB" });
+                float wallStart = Time.realtimeSinceStartup;
+                dl.Start();
+
+                float waitChunkDeadline = Time.realtimeSinceStartup + 5f;
+                while (dl.DownloadedBytes == 0 && Time.realtimeSinceStartup < waitChunkDeadline)
+                    await UniTask.Yield();
+                Assert.Greater(dl.DownloadedBytes, 0UL);
+
+                // 主动暂停 0.8s，暂停期间速率应为 0
+                dl.Pause();
+                Assert.AreEqual(0d, dl.SpeedBytesPerSecond);
+                await UniTask.Delay(TimeSpan.FromSeconds(0.8), ignoreTimeScale: true);
+
+                dl.Resume();
+                await dl;
+                float wallTotal = Time.realtimeSinceStartup - wallStart;
+
+                Assert.IsTrue(dl.IsSucceed, dl.Error);
+                double naiveWallSpeed = dl.TotalBytes / (double)wallTotal;
+                double reportedSpeed = dl.SpeedBytesPerSecond;
+                Assert.Greater(reportedSpeed, naiveWallSpeed * 1.25,
+                    $"扣除暂停时长后的速率 ({reportedSpeed:F0} B/s) 应明显高于包含暂停的墙钟均速 ({naiveWallSpeed:F0} B/s)。");
+
+                // 完成后再等待 0.25s，速率应已冻结不随时间衰减
+                await UniTask.Delay(TimeSpan.FromSeconds(0.25), ignoreTimeScale: true);
+                Assert.AreEqual(reportedSpeed, dl.SpeedBytesPerSecond, 0.001, "下载完成后 SpeedBytesPerSecond 应冻结最终有效速率。");
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadHandle_ConcurrentWorkerFailure_CancelsSiblingsWithoutObjectDisposedException() => UniTask.ToCoroutine(async () =>
+        {
+            // P3-1 回归：多并发下载中 1 个包 404 失败，其余并发包仍在慢速下载时，
+            // RunAsync 必须等所有并发 Worker 安全退出后再 Finish + Dispose(cancelCts)，不抛 ObjectDisposedException。
+            byte[] ok1 = CreateDeterministicBytes(64 * 1024, 1);
+            byte[] ok2 = CreateDeterministicBytes(64 * 1024, 2);
+            byte[] ok3 = CreateDeterministicBytes(64 * 1024, 3);
+            byte[] missing = CreateDeterministicBytes(16 * 1024, 4);
+
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            VFSManifest remoteManifest = WriteRemoteRelease(remoteDir, "2.0.0", new[]
+            {
+                ("pkg_ok1", "Data/Ok1", "guid_ok1", ok1),
+                ("pkg_ok2", "Data/Ok2", "guid_ok2", ok2),
+                ("pkg_ok3", "Data/Ok3", "guid_ok3", ok3),
+                ("pkg_missing", "Data/Missing", "guid_missing", missing)
+            });
+
+            // 删除远端 pkg_missing 制造并发 404 失败
+            string missingPkgFile = Path.Combine(remoteDir, VFSPaths.PackagesFolderName,
+                remoteManifest.Packages.First(p => p.PackageName == "pkg_missing").FileName);
+            File.Delete(missingPkgFile);
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir) { SupportRange = true, PerChunkDelayMs = 60 })
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, maxConcurrentDownloads: 4, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                VFSDownloadHandle dl = VirtualFileSystem.CreateDownload(new[]
+                {
+                    "Data/Ok1", "Data/Ok2", "Data/Ok3", "Data/Missing"
+                });
+
+                await dl;
+                Assert.AreEqual(VFSStatus.Failed, dl.Status);
+                Assert.IsFalse(string.IsNullOrEmpty(dl.Error));
+                Assert.DoesNotThrow(() => dl.Cancel(), "失败完成后再次调用 Cancel 应安全幂等。");
+            }
+        });
+
         // =====================================================================
         // 测试辅助方法与内置本地真实 HTTP 测试服务器（支持 206 Range & 200 非 Range 切换）
         // =====================================================================

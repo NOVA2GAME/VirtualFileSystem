@@ -68,9 +68,10 @@ namespace Nova.VFS
                     return localPath;
                 }
 
-                // 若持久化文件 MD5 损坏，尝试回退随包目录
+                // 若持久化文件 MD5 损坏，先清除其缓存认证标记再尝试回退随包目录
                 if (isPersistent)
                 {
+                    storage.InvalidateVerifiedPackage(package, deleteCorruptedPersistentFile: false);
                     string buildInPath = VFSPaths.GetBuildInPackagePath(package.FileName);
                     if (File.Exists(buildInPath) && (ulong)new FileInfo(buildInPath).Length == package.Size)
                     {

@@ -405,6 +405,118 @@ namespace Nova.VFS.Tests.EditMode
             Assert.IsTrue(avatarEntries.Any(e => e.Kind == VFSAssetKind.RawFile && e.PackageName == rawPkg.PackageName && e.Guid == "g_png"));
         }
 
+        [Test]
+        public void BreakDependencyCycles_PreservesMergedTrueAssetScc_InsideMergeBundleFolder()
+        {
+            // P0-2 回归：合包目录 P = { A, B, C }，独立包 Q = { X }，边 A <-> B，A -> X -> C。
+            // Tarjan SCC 识别出 {A, B} 后，后续包级破环必须将 {A, B} 作为不可拆分的原子单元整体移出，不能撕裂成跨包残环。
+            var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+            var a = AddExplicit(graph, "g_a", "Assets/P/A.prefab", VFSBuildAssetCategory.Asset, 10000, "Disk/P/A", mergedFolder: "Disk/P");
+            var b = AddExplicit(graph, "g_b", "Assets/P/B.prefab", VFSBuildAssetCategory.Asset, 10000, "Disk/P/B", mergedFolder: "Disk/P");
+            var c = AddExplicit(graph, "g_c", "Assets/P/C.prefab", VFSBuildAssetCategory.Asset, 10000, "Disk/P/C", mergedFolder: "Disk/P");
+            var x = AddExplicit(graph, "g_x", "Assets/Q/X.prefab", VFSBuildAssetCategory.Asset, 10000, "Disk/Q/X");
+
+            a.DirectDependencies.Add(b.Guid);
+            b.DirectDependencies.Add(a.Guid);
+            a.DirectDependencies.Add(x.Guid);
+            x.DirectDependencies.Add(c.Guid);
+
+            VFSGroupingResult plan = VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions());
+
+            Assert.IsFalse(HasAnyCycle(plan.Packages), "破环后输出分包图必须严格无环。");
+            PlannedPackage pkgA = plan.Packages.First(p => p.Assets.Any(n => n.Guid == a.Guid));
+            PlannedPackage pkgB = plan.Packages.First(p => p.Assets.Any(n => n.Guid == b.Guid));
+            PlannedPackage pkgC = plan.Packages.First(p => p.Assets.Any(n => n.Guid == c.Guid));
+            Assert.AreSame(pkgA, pkgB, "真实资产互引 SCC {A, B} 严禁被包级破环撕裂到不同包中。");
+            Assert.AreNotSame(pkgA, pkgC, "应将 {A, B} 与 C 分离以打破 P <-> Q 环路。");
+        }
+
+        [Test]
+        public void BreakDependencyCycles_NeverSplitsCycleMergedScc_EvenWhenSccAssetIsLargerThanSharedDirCulprit()
+        {
+            // P0-2 回归（无 MergeBundle 场景）：
+            // cycle_merged = { A(500KB) <-> B(10KB) }，共享目录 DirY = { Y(100KB), Z(80KB) }，边 A -> Y，Z -> B。
+            // 虽然 A(500KB) > Z(80KB)，但 cycle_merged 仅包含 1 个不可拆 SCC 单元，必须转而拆出 DirY 中的 Z。
+            var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+            var a = AddExplicit(graph, "g_ca", "Assets/Cyc/A.prefab", VFSBuildAssetCategory.Asset, 500UL * 1024UL, "Disk/CycA");
+            var b = AddExplicit(graph, "g_cb", "Assets/Cyc/B.prefab", VFSBuildAssetCategory.Asset, 10UL * 1024UL, "Disk/CycB");
+            var y = AddNode(graph, "g_y", "Assets/DirY/Y.mat", VFSBuildAssetCategory.Asset, 100UL * 1024UL);
+            var z = AddNode(graph, "g_z", "Assets/DirY/Z.mat", VFSBuildAssetCategory.Asset, 80UL * 1024UL);
+            var r1 = AddExplicit(graph, "g_r1", "Assets/R1.prefab", VFSBuildAssetCategory.Asset, 4096, "Disk/R1");
+            var r2 = AddExplicit(graph, "g_r2", "Assets/R2.prefab", VFSBuildAssetCategory.Asset, 4096, "Disk/R2");
+
+            a.DirectDependencies.Add(b.Guid);
+            b.DirectDependencies.Add(a.Guid);
+            a.DirectDependencies.Add(y.Guid);
+            z.DirectDependencies.Add(b.Guid);
+            r1.DirectDependencies.Add(y.Guid);
+            r1.DirectDependencies.Add(z.Guid);
+            r2.DirectDependencies.Add(y.Guid);
+            r2.DirectDependencies.Add(z.Guid);
+
+            VFSGroupingResult plan = VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions());
+
+            Assert.IsFalse(HasAnyCycle(plan.Packages), "输出分包图必须严格无环。");
+            PlannedPackage pkgA = plan.Packages.First(p => p.Assets.Any(n => n.Guid == a.Guid));
+            PlannedPackage pkgB = plan.Packages.First(p => p.Assets.Any(n => n.Guid == b.Guid));
+            Assert.AreSame(pkgA, pkgB, "单 SCC 单元的 cycle_merged 包严禁被拆裂。");
+            Assert.IsTrue(plan.Packages.Any(p => p.PackageName == "shared_acyclic_g_z"), "应拆出 DirY 中引发回边的 Z。");
+        }
+
+        [Test]
+        public void BreakDependencyCycles_ThrowsOnUnbreakableResidualCycleWithResidentPackage()
+        {
+            // P0-2 终态 DAG 门禁：若常驻包与单资产包存在不可破环（如 CustomShader <-> 单资产），必须抛异常阻断构建而非静默留环。
+            var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+            var shader = AddNode(graph, "g_shd", "Assets/Shaders/S.shader", VFSBuildAssetCategory.CustomShader, 2048);
+            var asset = AddExplicit(graph, "g_x", "Assets/X.mat", VFSBuildAssetCategory.Asset, 4096, "Disk/X");
+            shader.DirectDependencies.Add(asset.Guid);
+            asset.DirectDependencies.Add(shader.Guid);
+
+            Assert.Throws<InvalidOperationException>(() => VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions()));
+        }
+
+        [Test]
+        public void CustomShaders_AndPackageAssetsRawOrder_AreDeterministicAcrossInputOrder()
+        {
+            // P2-9 回归：不同字典插入顺序下，vfs_custom_shaders 与合并包的 Assets 原始顺序必须严格一致（不能依赖未排序枚举）。
+            VFSGroupingResult Run(bool reversed)
+            {
+                var nodes = new List<VFSBuildAssetNode>
+                {
+                    new VFSBuildAssetNode("g_shd_c", "Assets/Shaders/C.shader", VFSBuildAssetCategory.CustomShader, 1024),
+                    new VFSBuildAssetNode("g_shd_a", "Assets/Shaders/A.shader", VFSBuildAssetCategory.CustomShader, 1024),
+                    new VFSBuildAssetNode("g_shd_b", "Assets/Shaders/B.shader", VFSBuildAssetCategory.CustomShader, 1024),
+                };
+                var i2 = new VFSBuildAssetNode("g_i2", "Assets/UI/B.png", VFSBuildAssetCategory.Asset, 1024);
+                i2.AddExplicitPlacement("UI/Icons/B", "UI/Icons");
+                var i1 = new VFSBuildAssetNode("g_i1", "Assets/UI/A.png", VFSBuildAssetCategory.Asset, 1024);
+                i1.AddExplicitPlacement("UI/Icons/A", "UI/Icons");
+                nodes.Add(i2);
+                nodes.Add(i1);
+
+                if (reversed)
+                    nodes.Reverse();
+
+                var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < nodes.Count; i++)
+                    graph.Add(nodes[i].GraphKey, nodes[i]);
+
+                return VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions());
+            }
+
+            VFSGroupingResult forward = Run(false);
+            VFSGroupingResult reverse = Run(true);
+
+            string[] shadersForward = forward.Packages.First(p => p.PackageName == VFSManifest.CustomShadersPackageName).Assets.Select(a => a.Guid).ToArray();
+            string[] shadersReverse = reverse.Packages.First(p => p.PackageName == VFSManifest.CustomShadersPackageName).Assets.Select(a => a.Guid).ToArray();
+            CollectionAssert.AreEqual(shadersForward, shadersReverse, "vfs_custom_shaders 内部资产顺序必须与输入字典顺序无关。");
+
+            string[] folderForward = forward.Packages.First(p => p.GroupingTag == "FolderMerge:UI/Icons").Assets.Select(a => a.Guid).ToArray();
+            string[] folderReverse = reverse.Packages.First(p => p.GroupingTag == "FolderMerge:UI/Icons").Assets.Select(a => a.Guid).ToArray();
+            CollectionAssert.AreEqual(folderForward, folderReverse, "合并包内部资产顺序必须与输入字典顺序无关。");
+        }
+
         private static VFSBuildAssetNode AddNode(
             Dictionary<string, VFSBuildAssetNode> graph,
             string guid,

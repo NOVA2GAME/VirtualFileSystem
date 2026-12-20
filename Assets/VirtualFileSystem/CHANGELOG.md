@@ -5,6 +5,29 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- **空闲零引用自动卸载驱动**：配置 `VFSInitOptions.IdleUnloadDelaySeconds > 0` 时由框架内置轻量异步轮询自动回收零引用包（自适应间隔 `[0.1s, 5.0s]`，零回收项时零 GC）。
+- **可配置分包参数缓存与显式平台路径**：新增 `VFSBuildPipeline.SetGroupingOptions` / `GetGroupingOptions` 静态参数缓存；`VFSEditorPaths` 统一按 `VFSPlatform`（由 `BuildTarget` 映射）解析各平台构建与缓存目录。
+- **IL2CPP `link.xml` 自动同步**：SBP 构建完成后自动将生成的 `link.xml` 幂等同步至 `Assets/VFS/Generated/link.xml`。
+- **原生误克隆自愈告警**：`VFSInstanceReleaser` 触发激活态原生 `Object.Instantiate` 自愈时默认输出 `Debug.LogWarning`。
+
+### Changed
+- **运行时资源管理模块化重构**：将 `VFSResourceManager` 拆分为 `VFSPackageStore`、`VFSSceneLoader` 与 `VFSResourceManager` 三个内部协作模块，收敛三套重复异步资产加载管线，实现并发消费者共享实时 `Progress` 与 `CancellationTokenSource` 唯一所有权自动释放。
+- **跨机确定性构建**：二进制清单（v1）不再写入构建时间（时间与机器码仅保留于 UTF-8 `vfs_manifest_report.xml`），并对 Shader、依赖列表与破环遍历统一排序。
+- **编辑器增量变更过滤**：`VFSAssetSyncPostprocessor` 通过 `VFSDiskStore.IsAnyAssetPathRelevant` 过滤无关资产改动，避免大工程全量重扫 `ReferenceFolder`。
+- **弱引用相等性完善**：`VFSAssetReference.Equals` / `GetHashCode` 纳入引用种类（`Asset` / `Scene` / `RawFile`），避免同 GUID 混合集合碰撞。
+
+### Fixed
+- **三模式版本指针隔离**：`Online` 模式仅缓存 `Manifest/<remoteVersion>/` 而不覆写离线 `version.txt`，保障断网回退不丢失持久化完整旧版。
+- **WeakOnline 提交前完整性保障**：升级 `verified_packages.txt` 记录 `FileName|Size|LastWriteTimeUtcTicks` 并改为原子批量落盘；`WeakOnline` 提交前自动校验未认证或时间戳变动的持久化包，拦截同长度损坏包并触发修复；同步加载持久化坏包时对齐回退随包副本。
+- **SCC 原子破环与终态 DAG 门禁**：Bundle 级破环将 Tarjan 强连通分量锁定为不可拆分单元，破环结束后强制验证终态无环。
+- **Fail-Closed 孤儿包清理**：删除历史版本时若任一留存清单缺失或不可读，中止物理删包以防误删。
+- **多依赖加载防卸载与并发状态守卫**：异步多依赖加载中途立即临时钉住已加载包防止被 `UnloadUnusedAsync` 提前卸载；并发同步与异步加载增加状态守卫防迟到取消/失败覆写已就绪状态。
+- **`Single` 场景挂起取消防队列卡死**：`LoadSceneAsync(LoadSceneMode.Single, allowSceneActivation: false)` 取消时自动放行激活并补齐 `isShutdown` 检查。
+- **HTTP 非 Range 200 防大包 OOM 与下载稳定性**：Range 探测改用带字节上限的 `BoundedRangeDownloadHandler` 及时中止大包 `200` 响应并降级流式写盘；`VFSDownloadHandle.SpeedBytesPerSecond` 扣除暂停时长并在完成后冻结；并发 Worker 失败时等待全部 Worker 退出后再释放 `cancelCts`。
+
 ## [1.0.0] - 2026-12-20
 
 ### Added

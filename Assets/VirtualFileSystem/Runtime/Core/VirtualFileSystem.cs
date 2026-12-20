@@ -490,12 +490,18 @@ namespace Nova.VFS
         public static UniTask UnloadUnusedAsync(bool unloadUnityUnusedAssets = false) =>
             Backend.UnloadUnusedAsync(unloadUnityUnusedAssets);
 
+        /// <summary>
+        /// 运行期动态调整 0 引用包空闲自动卸载延迟（秒）：大于 0 自动启动内置轮询驱动，&lt;= 0 自动停止。
+        /// </summary>
         public static void SetIdleUnloadDelay(float delaySeconds)
         {
             if (activeBackend is RuntimeBundleBackend runtime)
                 runtime.IdleUnloadDelaySeconds = Math.Max(0f, delaySeconds);
         }
 
+        /// <summary>
+        /// 立即手动执行一次空闲卸载检查（通常无需调用，IdleUnloadDelaySeconds &gt; 0 时框架已内置自动驱动）。
+        /// </summary>
         public static void TickIdleUnload()
         {
             activeBackend?.TickIdleUnload(Time.realtimeSinceStartup);

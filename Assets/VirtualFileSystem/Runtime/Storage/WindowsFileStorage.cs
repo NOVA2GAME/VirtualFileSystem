@@ -15,9 +15,27 @@ namespace Nova.VFS
     /// </summary>
     public sealed class WindowsFileStorage : IFileStorage
     {
+        private readonly struct VerifiedEntry
+        {
+            public readonly ulong Size;
+            public readonly long LastWriteTimeUtcTicks;
+
+            public VerifiedEntry(ulong size, long lastWriteTimeUtcTicks)
+            {
+                Size = size;
+                LastWriteTimeUtcTicks = lastWriteTimeUtcTicks;
+            }
+        }
+
+        private const int VerifiedFlushBatchThreshold = 8;
+        private static readonly long VerifiedFlushIntervalTicks = TimeSpan.FromMilliseconds(250).Ticks;
+
         private readonly object verifiedLock = new object();
-        private readonly Dictionary<string, ulong> verifiedPersistentFiles =
-            new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, VerifiedEntry> verifiedPersistentFiles =
+            new Dictionary<string, VerifiedEntry>(StringComparer.OrdinalIgnoreCase);
+        private bool verifiedCacheDirty;
+        private int verifiedDirtyCount;
+        private long lastVerifiedFlushUtcTicks;
 
         public WindowsFileStorage()
         {
@@ -36,14 +54,25 @@ namespace Nova.VFS
                 return false;
             }
 
-            bool ok = TryReadManifestPair(
-                VFSPaths.GetPersistentManifestBinaryPath(activeVersion),
-                VFSPaths.GetPersistentManifestHashPath(activeVersion),
-                out bytes,
-                out hash);
+            bool ok = TryReadPersistentManifest(activeVersion, out bytes, out hash);
             if (!ok)
                 Debug.LogWarning($"[VFS] 持久化 version.txt 指向的版本 '{activeVersion}' 缺少有效清单或校验失败。");
             return ok;
+        }
+
+        public bool TryReadPersistentManifest(string resVersion, out byte[] bytes, out string hash)
+        {
+            bytes = null;
+            hash = null;
+
+            if (!VFSVersion.TryParse(resVersion, out VFSVersion parsed))
+                return false;
+
+            return TryReadManifestPair(
+                VFSPaths.GetPersistentManifestBinaryPath(parsed.Value),
+                VFSPaths.GetPersistentManifestHashPath(parsed.Value),
+                out bytes,
+                out hash);
         }
 
         public UniTask<VFSManifestReadResult> ReadBuildInManifestAsync(CancellationToken ct = default)
@@ -60,7 +89,10 @@ namespace Nova.VFS
             return UniTask.FromResult(new VFSManifestReadResult(ok, bytes, hash));
         }
 
-        public void WritePersistentManifest(string resVersion, byte[] bytes, string hash)
+        public void WritePersistentManifest(string resVersion, byte[] bytes, string hash) =>
+            WritePersistentManifest(resVersion, bytes, hash, updateVersionPointer: true);
+
+        public void WritePersistentManifest(string resVersion, byte[] bytes, string hash, bool updateVersionPointer)
         {
             if (!VFSVersion.TryParse(resVersion, out VFSVersion parsedVer))
                 throw new ArgumentException($"清单版本号无效: '{resVersion}'", nameof(resVersion));
@@ -83,6 +115,9 @@ namespace Nova.VFS
 
             ReplaceFile(tempBin, binPath);
             ReplaceFile(tempHash, hashPath);
+
+            if (!updateVersionPointer)
+                return;
 
             // 最后一步原子切换 version.txt 指针：旧版本 Manifest/<oldVer>/ 完整保留
             Directory.CreateDirectory(VFSPaths.PersistentRootDirectory);
@@ -160,6 +195,44 @@ namespace Nova.VFS
             return true;
         }
 
+        public bool IsLocalPackageVerifiedFast(VFSPackageInfo package, out string filePath, out bool isPersistent)
+        {
+            if (!TryResolveLocalPackage(package, out filePath, out isPersistent))
+                return false;
+
+            if (!isPersistent)
+                return true;
+
+            return IsCachedVerified(package.FileName, filePath, package.Size);
+        }
+
+        public void InvalidateVerifiedPackage(VFSPackageInfo package, bool deleteCorruptedPersistentFile = false)
+        {
+            if (package == null || string.IsNullOrEmpty(package.FileName))
+                return;
+
+            lock (verifiedLock)
+            {
+                if (verifiedPersistentFiles.Remove(package.FileName))
+                {
+                    verifiedCacheDirty = true;
+                    SaveVerifiedCacheUnlocked();
+                }
+            }
+
+            if (deleteCorruptedPersistentFile)
+                SafeDeleteFile(VFSPaths.GetPersistentPackagePath(package.FileName));
+        }
+
+        public void FlushVerifiedCache()
+        {
+            lock (verifiedLock)
+            {
+                if (verifiedCacheDirty)
+                    SaveVerifiedCacheUnlocked();
+            }
+        }
+
         public bool VerifyLocalPackageSync(VFSPackageInfo package, string filePath, bool isPersistent)
         {
             if (package == null || string.IsNullOrEmpty(filePath) || !FileExistsWithExpectedSize(filePath, package.Size))
@@ -168,17 +241,18 @@ namespace Nova.VFS
             if (!isPersistent)
                 return true;
 
-            if (IsCachedVerified(package.FileName, package.Size))
+            if (IsCachedVerified(package.FileName, filePath, package.Size))
                 return true;
 
             string actualMd5 = VFSUtility.ComputeFileMd5Hex(filePath);
             if (!string.Equals(actualMd5, package.Hash, StringComparison.OrdinalIgnoreCase))
             {
                 Debug.LogWarning($"[VFS] 持久化包 MD5 校验失败: {package.FileName}（期望 {package.Hash}，实际 {actualMd5}）");
+                InvalidateVerifiedPackage(package, deleteCorruptedPersistentFile: false);
                 return false;
             }
 
-            MarkVerified(package.FileName, package.Size);
+            MarkVerified(package.FileName, filePath, package.Size);
             return true;
         }
 
@@ -194,17 +268,18 @@ namespace Nova.VFS
             if (!isPersistent)
                 return true;
 
-            if (IsCachedVerified(package.FileName, package.Size))
+            if (IsCachedVerified(package.FileName, filePath, package.Size))
                 return true;
 
             string actualMd5 = await VFSUtility.ComputeFileMd5HexAsync(filePath, ct);
             if (!string.Equals(actualMd5, package.Hash, StringComparison.OrdinalIgnoreCase))
             {
                 Debug.LogWarning($"[VFS] 持久化包 MD5 校验失败: {package.FileName}（期望 {package.Hash}，实际 {actualMd5}）");
+                InvalidateVerifiedPackage(package, deleteCorruptedPersistentFile: false);
                 return false;
             }
 
-            MarkVerified(package.FileName, package.Size);
+            MarkVerified(package.FileName, filePath, package.Size);
             return true;
         }
 
@@ -235,7 +310,7 @@ namespace Nova.VFS
             Directory.CreateDirectory(VFSPaths.PersistentPackagesDirectory);
             string finalPath = VFSPaths.GetPersistentPackagePath(package.FileName);
             ReplaceFile(tempFilePath, finalPath);
-            MarkVerified(package.FileName, package.Size);
+            MarkVerified(package.FileName, finalPath, package.Size);
             return finalPath;
         }
 
@@ -440,20 +515,54 @@ namespace Nova.VFS
             }
         }
 
-        private bool IsCachedVerified(string fileName, ulong size)
+        private static bool TryGetLastWriteTimeUtcTicks(string filePath, out long ticks)
         {
-            lock (verifiedLock)
+            ticks = 0;
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+                return false;
+
+            try
             {
-                return verifiedPersistentFiles.TryGetValue(fileName, out ulong cachedSize) && cachedSize == size;
+                ticks = File.GetLastWriteTimeUtc(filePath).Ticks;
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
-        private void MarkVerified(string fileName, ulong size)
+        private bool IsCachedVerified(string fileName, string filePath, ulong size)
         {
+            if (!TryGetLastWriteTimeUtcTicks(filePath, out long lastWriteTicks))
+                return false;
+
             lock (verifiedLock)
             {
-                verifiedPersistentFiles[fileName] = size;
-                SaveVerifiedCacheUnlocked();
+                return verifiedPersistentFiles.TryGetValue(fileName, out VerifiedEntry cached) &&
+                       cached.Size == size &&
+                       cached.LastWriteTimeUtcTicks == lastWriteTicks;
+            }
+        }
+
+        private void MarkVerified(string fileName, string filePath, ulong size)
+        {
+            if (!TryGetLastWriteTimeUtcTicks(filePath, out long lastWriteTicks))
+                return;
+
+            lock (verifiedLock)
+            {
+                verifiedPersistentFiles[fileName] = new VerifiedEntry(size, lastWriteTicks);
+                verifiedCacheDirty = true;
+                verifiedDirtyCount++;
+
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (lastVerifiedFlushUtcTicks == 0 ||
+                    verifiedDirtyCount >= VerifiedFlushBatchThreshold ||
+                    nowTicks - lastVerifiedFlushUtcTicks >= VerifiedFlushIntervalTicks)
+                {
+                    SaveVerifiedCacheUnlocked();
+                }
             }
         }
 
@@ -462,6 +571,8 @@ namespace Nova.VFS
             lock (verifiedLock)
             {
                 verifiedPersistentFiles.Clear();
+                verifiedCacheDirty = false;
+                verifiedDirtyCount = 0;
                 string path = VFSPaths.PersistentVerifiedCachePath;
                 if (!File.Exists(path))
                     return;
@@ -474,12 +585,15 @@ namespace Nova.VFS
                         string line = lines[i].Trim();
                         if (string.IsNullOrEmpty(line))
                             continue;
-                        int sep = line.IndexOf('|');
-                        if (sep <= 0 || sep >= line.Length - 1)
+                        // 格式：FileName|Size|LastWriteTimeUtcTicks
+                        string[] parts = line.Split('|');
+                        if (parts.Length != 3 || string.IsNullOrEmpty(parts[0]))
                             continue;
-                        string name = line.Substring(0, sep);
-                        if (ulong.TryParse(line.Substring(sep + 1), out ulong size))
-                            verifiedPersistentFiles[name] = size;
+                        if (ulong.TryParse(parts[1], out ulong size) &&
+                            long.TryParse(parts[2], out long lastWriteTicks))
+                        {
+                            verifiedPersistentFiles[parts[0]] = new VerifiedEntry(size, lastWriteTicks);
+                        }
                     }
                 }
                 catch
@@ -501,7 +615,11 @@ namespace Nova.VFS
                 }
 
                 if (toRemove.Count == 0)
+                {
+                    if (verifiedCacheDirty)
+                        SaveVerifiedCacheUnlocked();
                     return;
+                }
 
                 for (int i = 0; i < toRemove.Count; i++)
                     verifiedPersistentFiles.Remove(toRemove[i]);
@@ -515,12 +633,23 @@ namespace Nova.VFS
             try
             {
                 Directory.CreateDirectory(VFSPaths.PersistentManifestDirectory);
-                var sb = new StringBuilder(verifiedPersistentFiles.Count * 64);
-                foreach (KeyValuePair<string, ulong> kvp in verifiedPersistentFiles)
+                var sb = new StringBuilder(verifiedPersistentFiles.Count * 80);
+                foreach (KeyValuePair<string, VerifiedEntry> kvp in verifiedPersistentFiles)
                 {
-                    sb.Append(kvp.Key).Append('|').Append(kvp.Value).Append('\n');
+                    sb.Append(kvp.Key)
+                      .Append('|')
+                      .Append(kvp.Value.Size)
+                      .Append('|')
+                      .Append(kvp.Value.LastWriteTimeUtcTicks)
+                      .Append('\n');
                 }
-                File.WriteAllText(VFSPaths.PersistentVerifiedCachePath, sb.ToString(), Encoding.UTF8);
+                string cachePath = VFSPaths.PersistentVerifiedCachePath;
+                string tempPath = cachePath + VFSPaths.AtomicWriteTempExtension;
+                File.WriteAllText(tempPath, sb.ToString(), new UTF8Encoding(false));
+                ReplaceFile(tempPath, cachePath);
+                verifiedCacheDirty = false;
+                verifiedDirtyCount = 0;
+                lastVerifiedFlushUtcTicks = DateTime.UtcNow.Ticks;
             }
             catch
             {

@@ -56,11 +56,13 @@ namespace Nova.VFS
 
             if (options.PlayMode == VFSPlayMode.Online)
             {
-                (VFSManifest manifest, byte[] bytes, string hash, bool matchedLocalPersistent) =
+                (VFSManifest manifest, byte[] bytes, string hash, bool matchedCachedPersistent) =
                     await FetchRemoteManifestInMemoryAsync(options.RemoteFileSource, ct);
 
-                if (!matchedLocalPersistent)
-                    storage.WritePersistentManifest(manifest.Version, bytes, hash);
+                // Online 模式仅缓存 Manifest/<remoteVersion>/ 而不推进 version.txt：
+                // version.txt 严格代表“本地完整可离线运行的版本指针”，防止半下载 Online 版本覆盖旧完整离线版本并支持手动改 version.txt 回退。
+                if (!matchedCachedPersistent)
+                    storage.WritePersistentManifest(manifest.Version, bytes, hash, updateVersionPointer: false);
 
                 return new VFSInitResult(manifest, isFallbackOffline: false);
             }
@@ -68,8 +70,12 @@ namespace Nova.VFS
             // WeakOnline：启动时尝试一次全量热更，全部新包校验通过才原子切换 version.txt 到新清单；否则安全回退本地完整旧版
             try
             {
-                (VFSManifest remoteManifest, byte[] remoteBytes, string remoteHash, bool matchedLocalPersistent) =
+                (VFSManifest remoteManifest, byte[] remoteBytes, string remoteHash, _) =
                     await FetchRemoteManifestInMemoryAsync(options.RemoteFileSource, ct);
+
+                // 提交前完整性保障：对持久化目录中未命中 verified_packages.txt（或修改时间已变）的本地包做并发异步 MD5 校验，
+                // 校验失败立即删除损坏副本使其自动回退随包或进入下方待下载列表，避免损坏包逃逸至离线运行期。
+                await VerifyUnverifiedPersistentPackagesAsync(remoteManifest, options.MaxConcurrentDownloads, ct);
 
                 var updateDlMgr = new VFSDownloadManager(
                     storage,
@@ -99,6 +105,7 @@ namespace Nova.VFS
 
                         if (!dl.IsSucceed)
                         {
+                            storage.FlushVerifiedCache();
                             Debug.LogWarning($"[VFS] WeakOnline 启动更新未完成（状态={dl.Status}，原因={dl.Error}），已安全回退本地完整版本。");
                             VFSManifest fallback = await LoadLocalCompleteManifestAsync(ct);
                             return new VFSInitResult(fallback, isFallbackOffline: true);
@@ -110,9 +117,14 @@ namespace Nova.VFS
                     updateDlMgr.Shutdown();
                 }
 
+                storage.FlushVerifiedCache();
+
                 // 仅当全部新包本地齐全且校验通过后，才原子写入新清单并切换 version.txt（不自动删除旧包，由业务按需调用 ClearUnusedCacheAsync）
-                if (!matchedLocalPersistent)
-                    storage.WritePersistentManifest(remoteManifest.Version, remoteBytes, remoteHash);
+                bool activePointerAlreadyMatches =
+                    storage.TryReadPersistentManifest(out _, out string activeHash) &&
+                    string.Equals(activeHash, remoteHash, StringComparison.OrdinalIgnoreCase);
+                if (!activePointerAlreadyMatches)
+                    storage.WritePersistentManifest(remoteManifest.Version, remoteBytes, remoteHash, updateVersionPointer: true);
                 return new VFSInitResult(remoteManifest, isFallbackOffline: false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -139,8 +151,8 @@ namespace Nova.VFS
             if (!VFSUtility.IsValidMd5Hex(remoteHash))
                 throw new InvalidDataException($"远端清单哈希不是有效的 32 位 MD5: '{remoteHash}'");
 
-            // 1. 若持久化目录已有同 Hash 清单且应用版本匹配，直接复用
-            if (storage.TryReadPersistentManifest(out byte[] pBytes, out string pHash) &&
+            // 1. 若持久化目录已归档同版本同 Hash 清单且应用版本匹配，直接复用（按版本号直查，不依赖 version.txt 指针）
+            if (storage.TryReadPersistentManifest(remoteVersion.Value, out byte[] pBytes, out string pHash) &&
                 string.Equals(pHash, remoteHash, StringComparison.OrdinalIgnoreCase))
             {
                 try
@@ -189,6 +201,61 @@ namespace Nova.VFS
             VFSManifest parsed = VFSManifest.FromBinary(manifestBytes);
             EnsureAppVersionMatches(parsed, "远端清单");
             return (parsed, manifestBytes, remoteHash, false);
+        }
+
+        private async UniTask VerifyUnverifiedPersistentPackagesAsync(
+            VFSManifest manifest,
+            int maxConcurrency,
+            CancellationToken ct)
+        {
+            if (manifest == null || manifest.Packages.Count == 0)
+                return;
+
+            var unverified = new List<(VFSPackageInfo pkg, string path)>();
+            for (int i = 0; i < manifest.Packages.Count; i++)
+            {
+                VFSPackageInfo pkg = manifest.Packages[i];
+                if (!storage.TryResolveLocalPackage(pkg, out string localPath, out bool isPersistent))
+                    continue;
+                if (!isPersistent)
+                    continue;
+                if (storage.IsLocalPackageVerifiedFast(pkg, out _, out _))
+                    continue;
+
+                unverified.Add((pkg, localPath));
+            }
+
+            if (unverified.Count == 0)
+                return;
+
+            int workerCount = Math.Min(Math.Max(1, maxConcurrency), unverified.Count);
+            int nextIndex = -1;
+
+            async UniTask WorkerAsync()
+            {
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int idx = Interlocked.Increment(ref nextIndex);
+                    if (idx >= unverified.Count)
+                        return;
+
+                    (VFSPackageInfo pkg, string path) item = unverified[idx];
+                    bool valid = await storage.VerifyLocalPackageAsync(item.pkg, item.path, isPersistent: true, ct);
+                    if (!valid)
+                    {
+                        Debug.LogWarning($"[VFS] WeakOnline 启动完整性校验发现损坏持久化包 '{item.pkg.FileName}'，已移除损坏副本并准备重新获取。");
+                        storage.InvalidateVerifiedPackage(item.pkg, deleteCorruptedPersistentFile: true);
+                    }
+                }
+            }
+
+            var tasks = new List<UniTask>(workerCount);
+            for (int w = 0; w < workerCount; w++)
+                tasks.Add(WorkerAsync());
+
+            await UniTask.WhenAll(tasks);
+            storage.FlushVerifiedCache();
         }
 
         private static bool IsAppVersionCompatible(VFSManifest manifest)

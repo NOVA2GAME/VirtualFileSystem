@@ -43,6 +43,10 @@ namespace Nova.VFS
                     handleGeneration = cloneGen;
                     initializedByVfs = true;
                     released = false;
+                    Debug.LogWarning(
+                        $"[VFS] 检测到对托管实例 '{name}' (GUID={vfsGuid}) 直接调用了原生 Unity Object.Instantiate，" +
+                        "已自动补领独立引用计数自愈；建议改用 VirtualFileSystem.Instantiate / InstantiateAsync（未激活对象无法自动自愈）。",
+                        this);
                 }
             }
         }
