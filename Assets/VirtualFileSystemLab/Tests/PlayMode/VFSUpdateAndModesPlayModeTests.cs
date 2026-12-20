@@ -853,6 +853,91 @@ namespace Nova.VFS.Tests.PlayMode
             }
         });
 
+        [UnityTest]
+        public IEnumerator Online_ClearUnusedCache_PreservesOfflineVersionPointerManifestAndPackages() => UniTask.ToCoroutine(async () =>
+        {
+            // v1.1.1 回归：持久化 version.txt 指向完整离线 v2，另有已废弃 v1 垃圾包；
+            // Online 启动激活远端 v3 后调用 ClearUnusedCacheAsync()：
+            // 1. 必须清理废弃 v1 清单与垃圾包；
+            // 2. 必须同时保留当前 Online 的 v3 以及离线 version.txt 指向的 v2 清单与独占包；
+            // 3. 随后断网切 WeakOnline 启动，必须仍能顺利命中完整离线 v2。
+            byte[] v1Garbage = CreateDeterministicBytes(8 * 1024, 1);
+            byte[] v2Only = CreateDeterministicBytes(10 * 1024, 2);
+            byte[] sharedData = CreateDeterministicBytes(12 * 1024, 3);
+            byte[] v3New = CreateDeterministicBytes(14 * 1024, 4);
+
+            WriteLocalPackageSet(buildInDir, "v0", new[] { ("pkg_shared", "Data/Shared", "guid_shared", sharedData) });
+            VFSManifest v1Manifest = WriteLocalPackageSet(persistentDir, "v1", new[]
+            {
+                ("pkg_v1_old", "Data/V1Old", "guid_v1", v1Garbage)
+            });
+            VFSManifest v2Manifest = WriteLocalPackageSet(persistentDir, "v2", new[]
+            {
+                ("pkg_shared", "Data/Shared", "guid_shared", sharedData),
+                ("pkg_v2_only", "Data/V2Only", "guid_v2", v2Only)
+            });
+            WriteRemoteRelease(remoteDir, "v3", new[]
+            {
+                ("pkg_shared", "Data/Shared", "guid_shared", sharedData),
+                ("pkg_v3_new", "Data/V3New", "guid_v3", v3New)
+            });
+
+            string v1PkgPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, v1Manifest.Packages[0].FileName);
+            string v2OnlyPkgPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName,
+                v2Manifest.Packages.First(p => p.PackageName == "pkg_v2_only").FileName);
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+
+                // 1. Online 激活 v3（version.txt 仍为 v2）并主动清理未用缓存
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v3", VirtualFileSystem.CurrentManifestVersion);
+
+                await VirtualFileSystem.ClearUnusedCacheAsync();
+
+                Assert.IsFalse(File.Exists(v1PkgPath), "既非活动 v3 也非离线指针 v2 的废弃 v1 包应被清理。");
+                Assert.IsFalse(Directory.Exists(VFSPaths.GetPersistentManifestDirectory("v1")), "废弃的 v1 清单目录应被清理。");
+                Assert.IsTrue(File.Exists(v2OnlyPkgPath), "Online 清缓存绝不能删除离线 version.txt 指向的 v2 独占包。");
+                Assert.IsTrue(Directory.Exists(VFSPaths.GetPersistentManifestDirectory("v2")), "Online 清缓存绝不能删除离线 version.txt 指向的 v2 清单目录。");
+                Assert.IsTrue(Directory.Exists(VFSPaths.GetPersistentManifestDirectory("v3")), "当前活动 v3 清单目录应保留。");
+
+                // 2. Fail-Closed：若破坏 v2 清单后再清理缓存，应中止删除防止误删
+                string v2BinPath = VFSPaths.GetPersistentManifestBinaryPath("v2");
+                byte[] v2OriginalBin = File.ReadAllBytes(v2BinPath);
+                string extraGarbage = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, "extra_00000000000000000000000000000000.pkg");
+                File.WriteAllBytes(extraGarbage, new byte[512]);
+                File.WriteAllBytes(v2BinPath, new byte[] { 1, 2, 3, 4 }); // 破坏 v2 清单触发 Fail-Closed
+
+                await VirtualFileSystem.ClearUnusedCacheAsync();
+                Assert.IsTrue(File.Exists(extraGarbage), "离线 version.txt 清单不可读时应 Fail-Closed 中止清理，不执行物理删除。");
+                Assert.IsTrue(File.Exists(v2OnlyPkgPath), "Fail-Closed 中止后离线 v2 独占包必须完好。");
+
+                // 恢复 v2 清单并关闭 Online
+                File.WriteAllBytes(v2BinPath, v2OriginalBin);
+                VirtualFileSystem.Shutdown();
+
+                // 3. 断网切 WeakOnline 启动 -> 必须仍能命中完整持久化 v2 并加载 v2 独占包
+                server.SimulateOffline = true;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v2", VirtualFileSystem.CurrentManifestVersion, "Online 清缓存后断网切 WeakOnline 必须仍可启动完整离线 v2。");
+                Assert.IsTrue(VirtualFileSystem.IsFallbackOffline);
+                using (RawAssetHandle h = VirtualFileSystem.LoadRawFile("Data/V2Only"))
+                {
+                    Assert.IsTrue(h.IsSucceed, h.Error);
+                    CollectionAssert.AreEqual(v2Only, h.ReadAllBytes());
+                }
+            }
+        });
+
         // =====================================================================
         // 测试辅助方法与内置本地真实 HTTP 测试服务器（支持 206 Range & 200 非 Range 切换）
         // =====================================================================

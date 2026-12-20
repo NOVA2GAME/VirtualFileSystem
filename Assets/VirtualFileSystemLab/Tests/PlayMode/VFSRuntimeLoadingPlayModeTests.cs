@@ -650,5 +650,59 @@ namespace Nova.VFS.Tests.PlayMode
                 Assert.IsTrue(retryHandle.IsSucceed && retryHandle.Asset != null, $"取消后重试加载应成功: {retryHandle.Error}");
             }
         });
+
+        [UnityTest]
+        public IEnumerator Shutdown_DuringSuspendedSceneLoad_UnblocksQueueAndAllowsCleanReinit() => UniTask.ToCoroutine(async () =>
+        {
+            // v1.1.1 回归：Additive 场景在 allowSceneActivation=false 挂起至 0.9 期间调用 VirtualFileSystem.Shutdown()，
+            // 必须放行挂起操作避免阻塞 Unity 异步场景队列，不抛异常，且重新 InitAsync 后可正常加载与卸载场景无泄漏。
+            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+
+            try
+            {
+                AsyncSceneHandle suspended = VirtualFileSystem.LoadSceneAsync(
+                    "TestVFS/VFS_LevelB",
+                    mode: LoadSceneMode.Additive,
+                    allowSceneActivation: false);
+
+                float deadline = Time.realtimeSinceStartup + 5f;
+                while (suspended.Progress < 0.9f && Time.realtimeSinceStartup < deadline)
+                    await UniTask.Yield();
+                Assert.GreaterOrEqual(suspended.Progress, 0.9f, "Additive 场景应已挂起至原生加载 0.9 阶段。");
+
+                // 挂起期间直接 Shutdown
+                Assert.DoesNotThrow(() => VirtualFileSystem.Shutdown());
+
+                // 等待被放行的原生场景操作完成，确认 Unity 场景队列未卡死
+                float settleDeadline = Time.realtimeSinceStartup + 5f;
+                while (!SceneManager.GetSceneByName("VFS_LevelB").isLoaded && Time.realtimeSinceStartup < settleDeadline)
+                    await UniTask.Yield();
+
+                Scene leftover = SceneManager.GetSceneByName("VFS_LevelB");
+                if (leftover.IsValid() && leftover.isLoaded)
+                    await SceneManager.UnloadSceneAsync(leftover);
+
+                // 重新初始化 VFS 并再次完整加载/卸载同一场景，验证引擎队列与包仓库均恢复干净
+                await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+                AsyncSceneHandle reload = VirtualFileSystem.LoadSceneAsync(
+                    "TestVFS/VFS_LevelB",
+                    mode: LoadSceneMode.Additive,
+                    allowSceneActivation: true);
+                await reload;
+                Assert.IsTrue(reload.IsSucceed && reload.Scene.IsValid(), $"Shutdown 重启后场景加载应正常成功: {reload.Error}");
+
+                await SceneManager.UnloadSceneAsync(reload.Scene);
+                await VirtualFileSystem.UnloadUnusedAsync();
+                Assert.IsFalse(
+                    VirtualFileSystem.CaptureDiagnosticsSnapshot().Packages.Any(p => p.PackageType == VFSPackageType.SceneBundle),
+                    "重启并卸载场景后不应残留 SceneBundle 泄漏。");
+            }
+            finally
+            {
+                Scene leftoverB = SceneManager.GetSceneByName("VFS_LevelB");
+                if (leftoverB.IsValid() && leftoverB.isLoaded && SceneManager.sceneCount > 1)
+                    await SceneManager.UnloadSceneAsync(leftoverB);
+            }
+        });
     }
 }

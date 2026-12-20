@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.1.0-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.1.1-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -138,7 +138,7 @@ https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSyste
 如需锁定特定版本标签、分支或提交，在末尾追加 `#<tag-or-branch>`：
 
 ```text
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.0
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.1
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -148,7 +148,7 @@ https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSyste
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.0"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.1"
   }
 }
 ```
@@ -413,6 +413,7 @@ public class VFSUsageExamples : MonoBehaviour
 | --- | --- |
 | **未激活态原生克隆边界** | 对处于未激活态（`activeInHierarchy == false`）的 VFS 托管实例调用 Unity 原生 `Object.Instantiate(go)` 时，Unity 不会立即触发 `Awake()` 补领引用；若原体销毁并执行 `UnloadUnusedAsync()` 后再激活克隆体，克隆体将失去资源依赖。激活态误克隆会触发自愈并打印 `Debug.LogWarning`。对象池或需克隆场景请使用路径 B（`LoadAsset` 持有模板），或统一调用 `VirtualFileSystem.Instantiate`。 |
 | **同步加载边界** | 同步加载 API（`LoadAsset` / `LoadRawFile` / `LoadScene` / `Instantiate`）仅读取本地已就绪资源（支持同帧同步接管在途本地异步请求）；在 `Online` 模式下若目标包尚未下载到本地，同步调用会静默返回 `Failed`（不阻塞主线程），请改用对应 `*Async` 接口或先用 `IsLocallyReady` 检查。 |
+| **`Single` 场景取消契约** | `LoadSceneAsync(..., LoadSceneMode.Single, allowSceneActivation: false)` 在依赖包加载阶段调用 `Cancel()` 会直接中止；一旦进入 Unity 原生 `SceneManager.LoadSceneAsync` 阶段，受限于引擎不可中止 `Single` 切场景，`Cancel()` 会将句柄置为 `Canceled` 并放行激活以防队列卡死，但无法阻止该场景激活（`Additive` 取消则会在放行后自动卸载）。 |
 | **IL2CPP 代码裁剪 (`link.xml`)** | SBP 构建时会自动将生成的 `link.xml` 同步至 `Assets/VFS/Generated/link.xml`（内容未变不覆写磁盘），供 Unity IL2CPP Managed Code Stripping 直接读取。 |
 | **Shader 变体覆盖** | 框架会自动收集项目依赖的自定义 `.shader` / `.shadergraph` / `.compute` / `.shadervariants` 并打入 `vfs_custom_shaders` 常驻包；如项目使用了运行期动态切换材质关键字，建议将对应 `ShaderVariantCollection` 加入 VFS 并保持 `WarmUpShaderVariants = true`。 |
 | **跨平台规划** | 当前版本已完成 Windows PC 全链路与真机验证，并预置了 `VFSPlatform` 枚举、异步随包清单接口与 WebGL 同步拦截；Android / iOS / macOS / Linux / WebGL 存储适配层将按需后续补齐。 |

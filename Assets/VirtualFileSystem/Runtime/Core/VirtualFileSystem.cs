@@ -428,6 +428,11 @@ namespace Nova.VFS
             return Backend.LoadSceneSync(info, new LoadSceneParameters(mode));
         }
 
+        /// <summary>
+        /// 异步加载场景（支持原生 allowSceneActivation 挂起语义，卸载由 SceneManager.sceneUnloaded 自动回收包计数）。
+        /// 注意取消契约：在依赖包加载阶段调用 Cancel() 会直接中止加载；一旦进入 Unity 原生 SceneManager.LoadSceneAsync 阶段，
+        /// Additive 模式会在放行激活后自动卸载，而 Single 模式受限于 Unity 引擎不可中止原生切场景，Cancel() 会将句柄置为 Canceled 并放行激活以避免阻塞异步场景队列，但无法阻止该 Single 场景最终激活。
+        /// </summary>
         public static AsyncSceneHandle LoadSceneAsync(
             string vfsPath,
             LoadSceneMode mode = LoadSceneMode.Single,
@@ -439,6 +444,9 @@ namespace Nova.VFS
             return Backend.LoadSceneAsync(info, new LoadSceneParameters(mode, physicsMode), allowSceneActivation);
         }
 
+        /// <summary>
+        /// 按弱引用异步加载场景；Cancel() 取消契约与路径重载一致（Single 模式进入 Unity 原生阶段后仅解锁队列，无法阻止场景激活）。
+        /// </summary>
         public static AsyncSceneHandle LoadSceneAsync(
             VFSSceneReference reference,
             LoadSceneMode mode = LoadSceneMode.Single,

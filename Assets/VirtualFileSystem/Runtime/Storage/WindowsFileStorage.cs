@@ -329,6 +329,51 @@ namespace Nova.VFS
             for (int i = 0; i < activeManifest.Packages.Count; i++)
                 validFileNames.Add(activeManifest.Packages[i].FileName);
 
+            var preservedVersions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                activeManifest.Version
+            };
+
+            // 若持久化离线指针 version.txt 指向与当前活动清单不同的版本（例如 Online 运行 v3 而离线完整版本仍为 v2），
+            // 必须一并保留该离线版本的清单目录与其引用的全部 .pkg，避免清缓存后断网无法回退；
+            // 若 version.txt 存在但格式无效或对应离线清单不可读，采用 Fail-Closed 策略中止清理防止误删。
+            if (TryReadVersionPointer(VFSPaths.PersistentVersionFilePath, out string offlineVersion, out bool versionFileExisted))
+            {
+                if (!string.Equals(offlineVersion, activeManifest.Version, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!TryReadPersistentManifest(offlineVersion, out byte[] offlineBytes, out _))
+                    {
+                        Debug.LogWarning(
+                            $"[VFS] 离线 version.txt 指向的版本 '{offlineVersion}' 清单缺失或不可读，已中止本次持久化缓存清理以防误删离线版本资源。");
+                        return;
+                    }
+
+                    VFSManifest offlineManifest;
+                    try
+                    {
+                        offlineManifest = VFSManifest.FromBinary(offlineBytes);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning(
+                            $"[VFS] 离线 version.txt 指向的版本 '{offlineVersion}' 清单解析失败（{ex.Message}），已中止本次持久化缓存清理以防误删离线版本资源。");
+                        return;
+                    }
+
+                    preservedVersions.Add(offlineVersion);
+                    if (!string.IsNullOrEmpty(offlineManifest.Version))
+                        preservedVersions.Add(offlineManifest.Version);
+                    for (int i = 0; i < offlineManifest.Packages.Count; i++)
+                        validFileNames.Add(offlineManifest.Packages[i].FileName);
+                }
+            }
+            else if (versionFileExisted)
+            {
+                Debug.LogWarning(
+                    $"[VFS] 持久化目录 version.txt 无法读取或格式无效（{VFSPaths.PersistentVersionFilePath}），已中止本次持久化缓存清理以防误删离线版本资源。");
+                return;
+            }
+
             if (Directory.Exists(VFSPaths.PersistentPackagesDirectory))
             {
                 string[] files = Directory.GetFiles(VFSPaths.PersistentPackagesDirectory);
@@ -364,7 +409,7 @@ namespace Nova.VFS
                 for (int i = 0; i < verDirs.Length; i++)
                 {
                     string folderVer = Path.GetFileName(verDirs[i]);
-                    if (!string.Equals(folderVer, activeManifest.Version, StringComparison.OrdinalIgnoreCase))
+                    if (!preservedVersions.Contains(folderVer))
                         SafeDeleteDirectory(verDirs[i]);
                 }
             }
