@@ -30,9 +30,18 @@ namespace Nova.VFS.Editor
             public VFSSceneSnapshot Snapshot;
         }
 
+        private sealed class PendingEditorScene
+        {
+            public HandleState State;
+            public int Generation;
+            public AsyncOperation Op;
+        }
+
         private readonly Dictionary<string, TrackedAsset> trackedAssets =
             new Dictionary<string, TrackedAsset>(StringComparer.OrdinalIgnoreCase);
         private readonly List<TrackedScene> trackedScenes = new List<TrackedScene>();
+        private readonly List<PendingEditorScene> pendingScenes = new List<PendingEditorScene>();
+        private bool isShutdown;
 
         public string BackendName => "EditorAssetDatabase";
         public VFSManifest Manifest { get; private set; }
@@ -313,7 +322,22 @@ namespace Nova.VFS.Editor
 
         public void Shutdown()
         {
+            if (isShutdown)
+                return;
+
+            isShutdown = true;
             SceneManager.sceneUnloaded -= OnUnitySceneUnloaded;
+
+            for (int i = pendingScenes.Count - 1; i >= 0; i--)
+            {
+                PendingEditorScene pending = pendingScenes[i];
+                if (pending.Op != null && !pending.Op.allowSceneActivation)
+                    pending.Op.allowSceneActivation = true;
+                if (pending.State != null && pending.State.IsValid(pending.Generation) && !pending.State.IsDone)
+                    pending.State.MarkCanceled("VFS 已关闭。");
+            }
+            pendingScenes.Clear();
+
             trackedAssets.Clear();
             trackedScenes.Clear();
             Manifest = null;
@@ -429,8 +453,22 @@ namespace Nova.VFS.Editor
             Action<AsyncOperation> setOp,
             Action<float> setProgress)
         {
+            var pending = new PendingEditorScene
+            {
+                State = state,
+                Generation = gen
+            };
+            pendingScenes.Add(pending);
+
             try
             {
+                if (isShutdown)
+                {
+                    if (state.IsValid(gen) && !state.IsDone)
+                        state.MarkCanceled("VFS 已关闭。");
+                    return;
+                }
+
                 AsyncOperation op = EditorSceneManager.LoadSceneAsyncInPlayMode(info.UnityAssetPath, parameters);
                 if (op == null)
                 {
@@ -438,17 +476,25 @@ namespace Nova.VFS.Editor
                     return;
                 }
 
+                pending.Op = op;
                 setOp(op);
                 op.allowSceneActivation = getAllowActivation();
                 while (!op.isDone)
                 {
-                    if (isCancelRequested() && !op.allowSceneActivation)
+                    if ((isCancelRequested() || isShutdown) && !op.allowSceneActivation)
                         op.allowSceneActivation = true;
-                    else if (!isCancelRequested() && op.allowSceneActivation != getAllowActivation())
+                    else if (!isCancelRequested() && !isShutdown && op.allowSceneActivation != getAllowActivation())
                         op.allowSceneActivation = getAllowActivation();
 
                     setProgress(op.progress);
                     await UniTask.Yield(PlayerLoopTiming.Update);
+                }
+
+                if (isShutdown)
+                {
+                    if (state.IsValid(gen) && !state.IsDone)
+                        state.MarkCanceled("VFS 已关闭。");
+                    return;
                 }
 
                 Scene scene = FindNewlyLoadedEditorScene(info.UnityAssetPath);
@@ -473,6 +519,10 @@ namespace Nova.VFS.Editor
             {
                 if (state.IsValid(gen))
                     state.MarkFailed(ex.Message);
+            }
+            finally
+            {
+                pendingScenes.Remove(pending);
             }
         }
 

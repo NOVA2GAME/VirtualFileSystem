@@ -938,6 +938,885 @@ namespace Nova.VFS.Tests.PlayMode
             }
         });
 
+        [UnityTest]
+        public IEnumerator CrossAppVersionUpgrade_ClearUnusedCache_ReclaimsObsoleteOldAppVersionAndStalePointer() => UniTask.ToCoroutine(async () =>
+        {
+            // v1.1.2 回归：客户端从 AppVersion 1.0.0 大版本升级到 2.0.0 后，持久化目录留有 1.0.0 的完整 v1 及 version.txt；
+            // 2.0.0 启动后调用 ClearUnusedCacheAsync() 应识别 AppVersion 不匹配，回收 1.0.0 旧清单、旧包及失效的旧 version.txt。
+            byte[] oldAppData = CreateDeterministicBytes(10 * 1024, 15);
+            byte[] newAppData = CreateDeterministicBytes(12 * 1024, 25);
+
+            VFSManifest oldAppManifest = WriteLocalPackageSet(persistentDir, "v1",
+                new[] { ("pkg_old_app", "Data/OldApp", "guid_old_app", oldAppData) }, appVersion: "1.0.0");
+            WriteLocalPackageSet(buildInDir, "v2",
+                new[] { ("pkg_new_app", "Data/NewApp", "guid_new_app", newAppData) }, appVersion: "2.0.0");
+
+            string oldAppPkgPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, oldAppManifest.Packages[0].FileName);
+
+            VFSPaths.TestAppVersionOverride = "2.0.0";
+            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            Assert.AreEqual("v2", VirtualFileSystem.CurrentManifestVersion);
+
+            await VirtualFileSystem.ClearUnusedCacheAsync();
+
+            Assert.IsFalse(File.Exists(oldAppPkgPath), "跨大版本遗留的 1.0.0 旧包不应被永久保护，应被 ClearUnusedCacheAsync 回收。");
+            Assert.IsFalse(Directory.Exists(VFSPaths.GetPersistentManifestDirectory("v1")), "跨大版本遗留的 1.0.0 旧清单目录应被回收。");
+            Assert.IsFalse(File.Exists(VFSPaths.PersistentVersionFilePath), "指向失效旧大版本的悬空 version.txt 应被一并清理。");
+        });
+
+        [UnityTest]
+        public IEnumerator ClearAllCache_DuringInFlightDownload_ProtectsActiveDownloadTempFile() => UniTask.ToCoroutine(async () =>
+        {
+            // v1.1.2 回归：Online 后台预下载进行中调用 ClearAllCacheAsync()，
+            // 必须将 VFSDownloadManager.inFlight 纳入保护集合，不删正在写入的 .download 临时文件，下载仍可顺利完成。
+            byte[] bigData = CreateDeterministicBytes(96 * 1024, 67);
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            WriteRemoteRelease(remoteDir, "2.0.0", new[]
+            {
+                ("pkg_inflight", "Data/InFlight", "guid_inflight", bigData)
+            });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir) { SupportRange = true, PerChunkDelayMs = 40 })
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, maxConcurrentDownloads: 1, chunkSizeBytes: 16 * 1024, maxRetries: 0);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                VFSDownloadHandle dl = VirtualFileSystem.CreateDownload("Data/InFlight");
+                dl.Start();
+
+                float deadline = Time.realtimeSinceStartup + 5f;
+                while (dl.DownloadedBytes == 0 && Time.realtimeSinceStartup < deadline)
+                    await UniTask.Yield();
+                Assert.Greater(dl.DownloadedBytes, 0UL, "应已写入首块 .download 临时文件。");
+
+                // 下载中途清空全部缓存：不能误删在途下载的 .download 临时文件
+                await VirtualFileSystem.ClearAllCacheAsync();
+
+                await dl;
+                Assert.IsTrue(dl.IsSucceed, $"在途下载的临时文件应受保护，不应因 ClearAllCacheAsync 失败: {dl.Error}");
+                using (RawAssetHandle h = VirtualFileSystem.LoadRawFile("Data/InFlight"))
+                {
+                    Assert.IsTrue(h.IsSucceed, h.Error);
+                    CollectionAssert.AreEqual(bigData, h.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadManager_SyncThrowingRemoteSource_DoesNotThrowObjectDisposedException() => UniTask.ToCoroutine(async () =>
+        {
+            // v1.1.2 回归：自定义 IRemoteFileSource.DownloadPackageAsync 同步抛异常时，
+            // VFSDownloadManager.ReleaseConsumer 不应对已 Dispose 的 SharedCts 调用 Cancel() 抛出 ObjectDisposedException 掩盖原错误。
+            byte[] remoteData = CreateDeterministicBytes(8 * 1024, 33);
+            VFSManifest manifest = BuildManifest("2.0.0", new[]
+            {
+                ("pkg_sync_err", "Data/SyncErr", "guid_sync_err", remoteData)
+            });
+            byte[] bin = manifest.ToBinary();
+            string hash = VFSUtility.ComputeMd5Hex(bin);
+
+            var syncThrowRemote = new SyncThrowingRemoteSource("2.0.0", bin, hash, "simulated_sync_download_error");
+            await VirtualFileSystem.InitAsync(new VFSInitOptions
+            {
+                PlayMode = VFSPlayMode.Online,
+                RemoteFileSource = syncThrowRemote
+            });
+
+            using (AsyncRawAssetHandle h = VirtualFileSystem.LoadRawFileAsync("Data/SyncErr"))
+            {
+                await h;
+                Assert.AreEqual(VFSStatus.Failed, h.Status);
+                Assert.IsTrue(
+                    h.Error != null && h.Error.Contains("simulated_sync_download_error"),
+                    $"应保留原始下载错误而非被 ObjectDisposedException 覆盖，实际 Error={h.Error}");
+            }
+        });
+
+        private sealed class SyncThrowingRemoteSource : IRemoteFileSource
+        {
+            private readonly string version;
+            private readonly byte[] manifestBytes;
+            private readonly string manifestHash;
+            private readonly string errorMessage;
+
+            public bool SupportsRangeResume => true;
+
+            public SyncThrowingRemoteSource(string version, byte[] manifestBytes, string manifestHash, string errorMessage)
+            {
+                this.version = version;
+                this.manifestBytes = manifestBytes;
+                this.manifestHash = manifestHash;
+                this.errorMessage = errorMessage;
+            }
+
+            public UniTask<string> GetRemoteVersionAsync(CancellationToken ct = default) => UniTask.FromResult(version);
+            public UniTask<string> GetManifestHashAsync(VFSVersion v, CancellationToken ct = default) => UniTask.FromResult(manifestHash);
+            public UniTask<byte[]> DownloadManifestAsync(VFSVersion v, CancellationToken ct = default) => UniTask.FromResult(manifestBytes);
+
+            public UniTask DownloadPackageAsync(
+                VFSPackageInfo package,
+                string tempSavePath,
+                IProgress<ulong> downloadedBytesProgress = null,
+                CancellationToken ct = default)
+            {
+                throw new IOException(errorMessage);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator DownloadManager_GetTempPathThrows_FailsPromptlyAllowsRetryAndWeakOnlineFallback() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-1 回归：storage.GetTempDownloadPath 在进入下载前抛 IOException 时，
+            // 共享任务必须立即 Fail、清理 inFlight 与释放 CTS（不永久挂起），故障解除后可重试成功，且 WeakOnline 能回退旧版。
+            byte[] v1Data = CreateDeterministicBytes(8 * 1024, 11);
+            byte[] v2Data = CreateDeterministicBytes(12 * 1024, 22);
+            WriteLocalPackageSet(buildInDir, "v1", new[] { ("pkg_v1", "Data/V1", "guid_v1", v1Data) });
+            WriteRemoteRelease(remoteDir, "v2", new[]
+            {
+                ("pkg_v1", "Data/V1", "guid_v1", v1Data),
+                ("pkg_v2", "Data/V2", "guid_v2", v2Data)
+            });
+
+            var inner = new WindowsFileStorage();
+            bool failTempPath = true;
+            var wrapper = new FaultInjectingStorage(
+                inner,
+                getTempPathOverride: pkg =>
+                {
+                    if (failTempPath)
+                        throw new IOException("simulated_downloads_dir_blocked");
+                    return inner.GetTempDownloadPath(pkg);
+                });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+
+                // 1. WeakOnline 遭遇 GetTempDownloadPath 抛错 -> 必须尽快失败并回退本地完整 v1（不挂起）
+                VirtualFileSystem.CustomStorageFactory = () => wrapper;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v1", VirtualFileSystem.CurrentManifestVersion, "GetTempDownloadPath 失败时 WeakOnline 应安全回退 v1。");
+                Assert.IsTrue(VirtualFileSystem.IsFallbackOffline);
+                VirtualFileSystem.Shutdown();
+
+                // 2. Online 遭遇 GetTempDownloadPath 抛错 -> 首个请求应立即 Failed 并保留原始错误；解除故障后同包重试应成功
+                VirtualFileSystem.CustomStorageFactory = () => wrapper;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                using (AsyncRawAssetHandle failedHandle = VirtualFileSystem.LoadRawFileAsync("Data/V2"))
+                {
+                    await failedHandle;
+                    Assert.AreEqual(VFSStatus.Failed, failedHandle.Status);
+                    Assert.IsTrue(
+                        failedHandle.Error != null && failedHandle.Error.Contains("simulated_downloads_dir_blocked"),
+                        $"应保留原始目录错误，实际 Error={failedHandle.Error}");
+                }
+
+                failTempPath = false;
+                using (AsyncRawAssetHandle retryHandle = VirtualFileSystem.LoadRawFileAsync("Data/V2"))
+                {
+                    await retryHandle;
+                    Assert.IsTrue(retryHandle.IsSucceed, $"解除临时目录故障后同包重试应成功: {retryHandle.Error}");
+                    CollectionAssert.AreEqual(v2Data, retryHandle.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator WeakOnline_ReadOnlyCorruptedPersistentPackage_FailsClosedAndFallsBackUntilWritable() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-2 回归：WeakOnline 检出同长度损坏持久化包，但因文件只读/被占导致删除失败时，
+            // 绝不能跳过该包并把 version.txt 提交到 v2，必须安全回退 v1；解除只读后再次启动才可修复并提交 v2。
+            byte[] v1Data = CreateDeterministicBytes(8 * 1024, 1);
+            byte[] v2NewData = CreateDeterministicBytes(16 * 1024, 2);
+
+            WriteLocalPackageSet(buildInDir, "v1", new[] { ("pkg_v1", "Data/V1", "guid_v1", v1Data) });
+            WriteLocalPackageSet(persistentDir, "v1", new[] { ("pkg_v1", "Data/V1", "guid_v1", v1Data) });
+            VFSManifest remoteV2 = WriteRemoteRelease(remoteDir, "v2", new[]
+            {
+                ("pkg_v1", "Data/V1", "guid_v1", v1Data),
+                ("pkg_ro_bad", "Data/RoBad", "guid_ro_bad", v2NewData)
+            });
+
+            VFSPackageInfo badPkg = remoteV2.Packages.First(p => p.PackageName == "pkg_ro_bad");
+            string badPersistentPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, badPkg.FileName);
+            Directory.CreateDirectory(Path.GetDirectoryName(badPersistentPath));
+            File.WriteAllBytes(badPersistentPath, new byte[v2NewData.Length]); // 同长度全零损坏
+            File.SetAttributes(badPersistentPath, FileAttributes.ReadOnly);
+
+            try
+            {
+                using (var server = new LocalVfsHttpTestServer(remoteDir))
+                {
+                    var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+
+                    // 1. 坏包只读无法删除 -> WeakOnline 必须中止提交并安全回退完整 v1
+                    await VirtualFileSystem.InitAsync(new VFSInitOptions
+                    {
+                        PlayMode = VFSPlayMode.WeakOnline,
+                        RemoteFileSource = remote
+                    });
+                    Assert.AreEqual("v1", VirtualFileSystem.CurrentManifestVersion, "损坏包无法删除时绝不能提交 v2。");
+                    Assert.IsTrue(VirtualFileSystem.IsFallbackOffline);
+                    Assert.AreEqual("v1", File.ReadAllText(VFSPaths.PersistentVersionFilePath, Encoding.UTF8).Trim(),
+                        "回退时持久化 version.txt 必须仍保持 v1。");
+                    using (RawAssetHandle hV1 = VirtualFileSystem.LoadRawFile("Data/V1"))
+                    {
+                        Assert.IsTrue(hV1.IsSucceed, hV1.Error);
+                        CollectionAssert.AreEqual(v1Data, hV1.ReadAllBytes());
+                    }
+                    VirtualFileSystem.Shutdown();
+
+                    // 2. 解除只读后再次 WeakOnline 启动 -> 移除坏包、重新下载校验并原子推进到 v2
+                    File.SetAttributes(badPersistentPath, FileAttributes.Normal);
+                    await VirtualFileSystem.InitAsync(new VFSInitOptions
+                    {
+                        PlayMode = VFSPlayMode.WeakOnline,
+                        RemoteFileSource = remote
+                    });
+                    Assert.AreEqual("v2", VirtualFileSystem.CurrentManifestVersion, "解除只读后 WeakOnline 应成功修复坏包并提交 v2。");
+                    Assert.IsFalse(VirtualFileSystem.IsFallbackOffline);
+                    using (RawAssetHandle hV2 = VirtualFileSystem.LoadRawFile("Data/RoBad"))
+                    {
+                        Assert.IsTrue(hV2.IsSucceed, hV2.Error);
+                        CollectionAssert.AreEqual(v2NewData, hV2.ReadAllBytes());
+                    }
+                }
+            }
+            finally
+            {
+                if (File.Exists(badPersistentPath))
+                    File.SetAttributes(badPersistentPath, FileAttributes.Normal);
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadManager_ImmediateRetryInsideFailureCallback_PreservesDeduplication() => UniTask.ToCoroutine(async () =>
+        {
+            // P2-1 回归：第一次异步下载失败并在 Completed 同步回调里立刻重试同包时，
+            // 旧任务不得在 finally 中误删新登记的共享任务，第三个并发请求应复用第二次重试（远端总请求次数 == 2）。
+            byte[] payload = CreateDeterministicBytes(12 * 1024, 44);
+            VFSManifest manifest = BuildManifest("2.0.0", new[]
+            {
+                ("pkg_retry", "Data/Retry", "guid_retry", payload)
+            });
+            byte[] bin = manifest.ToBinary();
+            string hash = VFSUtility.ComputeMd5Hex(bin);
+
+            var secondAttemptGate = new UniTaskCompletionSource();
+            var controlledRemote = new ControlledRetryRemoteSource("2.0.0", bin, hash, payload, secondAttemptGate);
+
+            await VirtualFileSystem.InitAsync(new VFSInitOptions
+            {
+                PlayMode = VFSPlayMode.Online,
+                RemoteFileSource = controlledRemote
+            });
+
+            AsyncRawAssetHandle retryHandle = default;
+            bool retryLaunched = false;
+
+            using (AsyncRawAssetHandle first = VirtualFileSystem.LoadRawFileAsync("Data/Retry"))
+            {
+                first.OnCompleted(_ =>
+                {
+                    // 在失败通知的同步回调中立即发起同包重试
+                    retryHandle = VirtualFileSystem.LoadRawFileAsync("Data/Retry");
+                    retryLaunched = true;
+                });
+
+                await first;
+                Assert.AreEqual(VFSStatus.Failed, first.Status);
+                Assert.IsTrue(retryLaunched, "失败回调应已同步发起第二次重试。");
+
+                // 第三个请求并发加入：若旧任务未误删 inFlight，应共享第二次重试而非触发第三次远端请求
+                using (AsyncRawAssetHandle third = VirtualFileSystem.LoadRawFileAsync("Data/Retry"))
+                {
+                    await UniTask.Yield();
+                    Assert.AreEqual(2, controlledRemote.DownloadCallCount,
+                        "旧任务绝不能误删同步回调新登记的共享下载任务，第三个请求应与第二次重试去重。");
+
+                    secondAttemptGate.TrySetResult();
+                    await retryHandle;
+                    await third;
+
+                    Assert.IsTrue(retryHandle.IsSucceed, retryHandle.Error);
+                    Assert.IsTrue(third.IsSucceed, third.Error);
+                    CollectionAssert.AreEqual(payload, retryHandle.ReadAllBytes());
+                    CollectionAssert.AreEqual(payload, third.ReadAllBytes());
+                }
+                retryHandle.Dispose();
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadHandle_PausedBeforeStart_ShutdownCancelsPromptly() => UniTask.ToCoroutine(async () =>
+        {
+            // P2-2 回归：对批量预下载先 Pause() 再 Start()，此时工作协程阻塞在 resumeSignal；
+            // 调用 VirtualFileSystem.Shutdown() 必须主动取消并唤醒暂停等待者，await dl 立刻以 Canceled 结束不挂起。
+            byte[] data = CreateDeterministicBytes(16 * 1024, 55);
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            WriteRemoteRelease(remoteDir, "2.0.0", new[] { ("pkg_paused", "Data/Paused", "guid_paused", data) });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                VFSDownloadHandle dl = VirtualFileSystem.CreateDownload("Data/Paused");
+                dl.Pause();
+                dl.Start();
+                await UniTask.Yield();
+                Assert.IsTrue(dl.IsPaused);
+                Assert.IsFalse(dl.IsDone);
+
+                VirtualFileSystem.Shutdown();
+
+                await dl;
+                Assert.IsTrue(dl.IsDone, "Shutdown 后暂停中的批量下载句柄必须结束。");
+                Assert.AreEqual(VFSStatus.Canceled, dl.Status);
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator ClearAllCache_BlocksNewDownloadUntilCleanupFinishes() => UniTask.ToCoroutine(async () =>
+        {
+            // P2-3 回归：ClearAllCacheAsync() 已进入后台清理阶段后才发起的新下载，
+            // 必须等待后台清理门闩释放后再启动下载，防止新断点文件被清理线程并发删除。
+            byte[] data = CreateDeterministicBytes(32 * 1024, 77);
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            WriteRemoteRelease(remoteDir, "2.0.0", new[] { ("pkg_after_clear", "Data/AfterClear", "guid_after_clear", data) });
+
+            var inner = new WindowsFileStorage();
+            var enteredClear = new ManualResetEventSlim(false);
+            var releaseClear = new ManualResetEventSlim(false);
+            var wrapper = new FaultInjectingStorage(
+                inner,
+                clearAllOverride: protectedFiles =>
+                {
+                    enteredClear.Set();
+                    releaseClear.Wait(TimeSpan.FromSeconds(5));
+                    inner.ClearAllPersistentCache(protectedFiles);
+                });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+                VirtualFileSystem.CustomStorageFactory = () => wrapper;
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                int requestsBefore = server.TotalRequests;
+                UniTask clearTask = VirtualFileSystem.ClearAllCacheAsync();
+
+                float deadline = Time.realtimeSinceStartup + 5f;
+                while (!enteredClear.IsSet && Time.realtimeSinceStartup < deadline)
+                    await UniTask.Yield();
+                Assert.IsTrue(enteredClear.IsSet, "后台线程应已进入 ClearAllPersistentCache。");
+
+                using (AsyncRawAssetHandle h = VirtualFileSystem.LoadRawFileAsync("Data/AfterClear"))
+                {
+                    await UniTask.Delay(TimeSpan.FromMilliseconds(100), ignoreTimeScale: true);
+                    Assert.AreEqual(requestsBefore, server.TotalRequests,
+                        "ClearAllCacheAsync 清理完成前，新发起的下载应等待门闩释放而不抢先建临时文件。");
+
+                    releaseClear.Set();
+                    await clearTask;
+                    await h;
+
+                    Assert.IsTrue(h.IsSucceed, $"门闩释放后新下载应完整成功: {h.Error}");
+                    CollectionAssert.AreEqual(data, h.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator CrossAppVersionUpgrade_SameResVersion_ClearUnusedCacheReclaimsOldApp() => UniTask.ToCoroutine(async () =>
+        {
+            // 跨 AppVersion 同 ResVersion 回归：1.0.0 与 2.0.0 复用同名 ResVersion="1.0.0" 时，
+            // ClearUnusedCacheAsync() 仍必须校验持久化清单的 AppVersion，回收旧 1.0.0 包、清单目录与悬空 version.txt。
+            byte[] oldAppData = CreateDeterministicBytes(10 * 1024, 17);
+            byte[] newAppData = CreateDeterministicBytes(12 * 1024, 27);
+
+            VFSManifest oldManifest = WriteLocalPackageSet(persistentDir, "1.0.0",
+                new[] { ("pkg_old_samever", "Data/OldSameVer", "guid_old_sv", oldAppData) }, appVersion: "1.0.0");
+            WriteLocalPackageSet(buildInDir, "1.0.0",
+                new[] { ("pkg_new_samever", "Data/NewSameVer", "guid_new_sv", newAppData) }, appVersion: "2.0.0");
+
+            string oldPkgPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, oldManifest.Packages[0].FileName);
+
+            VFSPaths.TestAppVersionOverride = "2.0.0";
+            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            Assert.AreEqual("1.0.0", VirtualFileSystem.CurrentManifestVersion);
+
+            await VirtualFileSystem.ClearUnusedCacheAsync();
+
+            Assert.IsFalse(File.Exists(oldPkgPath), "跨 AppVersion 同 ResVersion 的旧包应被回收。");
+            Assert.IsFalse(Directory.Exists(VFSPaths.GetPersistentManifestDirectory("1.0.0")), "属于旧 AppVersion 的持久化清单目录应被回收。");
+            Assert.IsFalse(File.Exists(VFSPaths.PersistentVersionFilePath), "属于旧 AppVersion 的悬空 version.txt 应被清理。");
+        });
+
+        [UnityTest]
+        public IEnumerator WeakOnline_VersionPointerReplaceTempFileLocked_PreservesOldVersionPointerAndFallsBack() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-1（六轮）回归：提交 version.txt 时若 version.txt.tmp 被独占锁住导致 File.Replace 全部重试失败，
+            // 绝不能先删旧 version.txt 再 Move 导致旧指针丢失回退随包 v0；必须完整保留旧 v1 指针，解除占用后再切至 v2。
+            byte[] v0Data = CreateDeterministicBytes(8 * 1024, 1);
+            byte[] v1OnlyData = CreateDeterministicBytes(10 * 1024, 2);
+            byte[] v2NewData = CreateDeterministicBytes(12 * 1024, 3);
+
+            WriteLocalPackageSet(buildInDir, "v0", new[] { ("pkg_v0", "Data/V0", "guid_v0", v0Data) });
+            WriteLocalPackageSet(persistentDir, "v1", new[] { ("pkg_v1_only", "Data/V1Only", "guid_v1_only", v1OnlyData) });
+            WriteRemoteRelease(remoteDir, "v2", new[]
+            {
+                ("pkg_v1_only", "Data/V1Only", "guid_v1_only", v1OnlyData),
+                ("pkg_v2_new", "Data/V2New", "guid_v2_new", v2NewData)
+            });
+
+            string tempVerPath = VFSPaths.PersistentVersionFilePath + VFSPaths.AtomicWriteTempExtension;
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+
+                // 先创建空临时文件，再以 Open + Read + ReadWrite（不含 FileShare.Delete）持有 version.txt.tmp：
+                // 允许 WriteAllText 成功写入 "v2"，同时精准阻止 File.Replace 重命名/删除临时文件。
+                File.WriteAllText(tempVerPath, string.Empty, new UTF8Encoding(false));
+                using (var lockStream = new FileStream(tempVerPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    await VirtualFileSystem.InitAsync(new VFSInitOptions
+                    {
+                        PlayMode = VFSPlayMode.WeakOnline,
+                        RemoteFileSource = remote
+                    });
+
+                    Assert.AreEqual("v2", File.ReadAllText(tempVerPath, Encoding.UTF8).Trim(),
+                        "WriteAllText 应已将 v2 写入临时文件，确认精准命中了 File.Replace 失败路径。");
+                    Assert.IsTrue(File.Exists(VFSPaths.PersistentVersionFilePath), "替换失败绝不能删除原有 version.txt。");
+                    Assert.AreEqual("v1", File.ReadAllText(VFSPaths.PersistentVersionFilePath, Encoding.UTF8).Trim(),
+                        "替换失败后 version.txt 必须仍保持旧值 v1，不能丢失导致退回随包 v0。");
+                    Assert.AreEqual("v1", VirtualFileSystem.CurrentManifestVersion, "应回退到本地完整 v1 而非随包 v0。");
+                    Assert.IsTrue(VirtualFileSystem.IsFallbackOffline);
+                    using (RawAssetHandle hV1 = VirtualFileSystem.LoadRawFile("Data/V1Only"))
+                    {
+                        Assert.IsTrue(hV1.IsSucceed, hV1.Error);
+                        CollectionAssert.AreEqual(v1OnlyData, hV1.ReadAllBytes());
+                    }
+                    VirtualFileSystem.Shutdown();
+                }
+
+                // 解除临时文件占用后再次 WeakOnline 启动 -> 应顺利提交并切至 v2
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote
+                });
+                Assert.AreEqual("v2", VirtualFileSystem.CurrentManifestVersion);
+                Assert.IsFalse(VirtualFileSystem.IsFallbackOffline);
+                Assert.AreEqual("v2", File.ReadAllText(VFSPaths.PersistentVersionFilePath, Encoding.UTF8).Trim());
+                using (RawAssetHandle hV2 = VirtualFileSystem.LoadRawFile("Data/V2New"))
+                {
+                    Assert.IsTrue(hV2.IsSucceed, hV2.Error);
+                    CollectionAssert.AreEqual(v2NewData, hV2.ReadAllBytes());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator WeakOnline_PausedCallback_ShutdownUnblocksInitAndAllowsReinit() => UniTask.ToCoroutine(async () =>
+        {
+            // P1-2（六轮）回归：OnWeakOnlineUpdateAsync 回调内暂停批次并 await dl 时，
+            // 外部调用 VirtualFileSystem.Shutdown() 必须取消该批次并退出 InitAsync、复位 isInitializing，允许后续重新初始化。
+            byte[] v1Data = CreateDeterministicBytes(8 * 1024, 10);
+            byte[] v2Data = CreateDeterministicBytes(16 * 1024, 20);
+            WriteLocalPackageSet(buildInDir, "v1", new[] { ("pkg_v1", "Data/V1", "guid_v1", v1Data) });
+            WriteLocalPackageSet(persistentDir, "v1", new[] { ("pkg_v1", "Data/V1", "guid_v1", v1Data) });
+            WriteRemoteRelease(remoteDir, "v2", new[]
+            {
+                ("pkg_v1", "Data/V1", "guid_v1", v1Data),
+                ("pkg_v2", "Data/V2", "guid_v2", v2Data)
+            });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+                bool enteredCallback = false;
+                VFSDownloadHandle capturedHandle = null;
+
+                UniTask initTask = VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.WeakOnline,
+                    RemoteFileSource = remote,
+                    OnWeakOnlineUpdateAsync = async dl =>
+                    {
+                        capturedHandle = dl;
+                        dl.Pause();
+                        dl.Start();
+                        enteredCallback = true;
+                        await dl;
+                    }
+                });
+
+                float deadline = Time.realtimeSinceStartup + 5f;
+                while (!enteredCallback && Time.realtimeSinceStartup < deadline)
+                    await UniTask.Yield();
+                Assert.IsTrue(enteredCallback, "应已进入 OnWeakOnlineUpdateAsync 回调并暂停在 await dl。");
+
+                VirtualFileSystem.Shutdown();
+
+                bool canceled = false;
+                try
+                {
+                    await initTask.Timeout(TimeSpan.FromSeconds(5));
+                }
+                catch (OperationCanceledException)
+                {
+                    canceled = true;
+                }
+
+                Assert.IsTrue(canceled, "Shutdown 应取消 WeakOnline 初始化并抛出 OperationCanceledException 而非卡死。");
+                Assert.IsNotNull(capturedHandle);
+                Assert.AreEqual(VFSStatus.Canceled, capturedHandle.Status);
+                Assert.AreEqual("v1", File.ReadAllText(VFSPaths.PersistentVersionFilePath, Encoding.UTF8).Trim(),
+                    "取消初始化时不得推进 version.txt。");
+
+                // 验证 isInitializing 已复位，可正常重新初始化
+                await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+                Assert.AreEqual("v1", VirtualFileSystem.CurrentManifestVersion);
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadManager_Shutdown_IsolatesThrowingBatchCallbackAndPreventsPostShutdownStart() => UniTask.ToCoroutine(async () =>
+        {
+            // P2（六轮）回归：Shutdown 逐个取消已启动批次时，首个批次的 Completed 回调抛异常不得中断其余批次取消与后端关闭；
+            // 未启动的旧句柄在 Shutdown 后调用 Start() 应直接以 Canceled 结束而不触发网络请求。
+            byte[] dataA = CreateDeterministicBytes(16 * 1024, 31);
+            byte[] dataB = CreateDeterministicBytes(16 * 1024, 32);
+            WriteLocalPackageSet(buildInDir, "1.0.0", Array.Empty<(string, string, string, byte[])>());
+            WriteRemoteRelease(remoteDir, "2.0.0", new[]
+            {
+                ("pkg_cb_a", "Data/CbA", "guid_cb_a", dataA),
+                ("pkg_cb_b", "Data/CbB", "guid_cb_b", dataB)
+            });
+
+            using (var server = new LocalVfsHttpTestServer(remoteDir))
+            {
+                var remote = new HttpRemoteFileSource(server.BaseUrl, chunkSizeBytes: 8 * 1024, maxRetries: 0);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = remote
+                });
+
+                VFSDownloadHandle dl1 = VirtualFileSystem.CreateDownload("Data/CbA");
+                VFSDownloadHandle dl2 = VirtualFileSystem.CreateDownload("Data/CbB");
+                VFSDownloadHandle dlUnstarted = VirtualFileSystem.CreateDownload("Data/CbA");
+
+                dl1.Completed += _ => throw new InvalidOperationException("simulated_batch_callback_boom");
+                dl1.Pause();
+                dl1.Start();
+                dl2.Pause();
+                dl2.Start();
+                await UniTask.Yield();
+
+                LogAssert.Expect(LogType.Exception, new System.Text.RegularExpressions.Regex(@"simulated_batch_callback_boom"));
+                Assert.DoesNotThrow(() => VirtualFileSystem.Shutdown(), "业务 Completed 回调异常应被隔离，不能中断 Shutdown。");
+
+                await dl2.ToUniTask().Timeout(TimeSpan.FromSeconds(5));
+                Assert.AreEqual(VFSStatus.Canceled, dl2.Status, "首个批次回调抛错后，第二个暂停批次仍应被正常取消。");
+
+                int reqBeforeUnstarted = server.TotalRequests;
+                dlUnstarted.Start();
+                Assert.AreEqual(VFSStatus.Canceled, dlUnstarted.Status, "Shutdown 后旧的未启动句柄调用 Start() 应立即 Canceled。");
+                Assert.AreEqual(reqBeforeUnstarted, server.TotalRequests, "Shutdown 后旧句柄不得再发起网络请求。");
+
+                // 确认可正常重新初始化
+                await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+                Assert.AreEqual("1.0.0", VirtualFileSystem.CurrentManifestVersion);
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadManager_TwoBatchHandlesImmediateRetry_DeduplicatesAtDownloadLayer() => UniTask.ToCoroutine(async () =>
+        {
+            // 第 6.5 节回归：直接通过独立批量下载句柄（绕过 VFSResourceManager / VFSPackageStore 共享层）验证 VFSDownloadManager 层去重：
+            // 批次 1 异步失败并在 Completed 同步回调中立刻启动批次 2（挂起），退出通知栈后再启动批次 3，远端总调用数必须为 2。
+            byte[] payload = CreateDeterministicBytes(12 * 1024, 61);
+            VFSManifest manifest = BuildManifest("2.0.0", new[]
+            {
+                ("pkg_dl_dedup", "Data/DlDedup", "guid_dl_dedup", payload)
+            });
+            byte[] bin = manifest.ToBinary();
+            string hash = VFSUtility.ComputeMd5Hex(bin);
+
+            var secondGate = new UniTaskCompletionSource();
+            var controlledRemote = new ControlledRetryRemoteSource("2.0.0", bin, hash, payload, secondGate);
+
+            await VirtualFileSystem.InitAsync(new VFSInitOptions
+            {
+                PlayMode = VFSPlayMode.Online,
+                RemoteFileSource = controlledRemote
+            });
+
+            VFSDownloadHandle batch2 = null;
+            VFSDownloadHandle batch1 = VirtualFileSystem.CreateDownload("Data/DlDedup");
+            batch1.Completed += _ =>
+            {
+                batch2 = VirtualFileSystem.CreateDownload("Data/DlDedup");
+                batch2.Start();
+            };
+
+            try
+            {
+                batch1.Start();
+                await batch1.ToUniTask().Timeout(TimeSpan.FromSeconds(5));
+                Assert.AreEqual(VFSStatus.Failed, batch1.Status);
+                Assert.IsNotNull(batch2, "batch1 失败回调应已同步启动 batch2。");
+
+                // 让出一帧彻底跨过首个失败通知栈后，再创建独立 batch3：应在 VFSDownloadManager.inFlight 中与 batch2 去重
+                await UniTask.Yield();
+                VFSDownloadHandle batch3 = VirtualFileSystem.CreateDownload("Data/DlDedup");
+                batch3.Start();
+                await UniTask.Yield();
+
+                Assert.AreEqual(2, controlledRemote.DownloadCallCount,
+                    "VFSDownloadManager 层必须保留 batch2 的 inFlight 登记，batch3 应复用 batch2（远端总请求 == 2）。");
+
+                secondGate.TrySetResult();
+                await batch2.ToUniTask().Timeout(TimeSpan.FromSeconds(5));
+                await batch3.ToUniTask().Timeout(TimeSpan.FromSeconds(5));
+
+                Assert.IsTrue(batch2.IsSucceed, batch2.Error);
+                Assert.IsTrue(batch3.IsSucceed, batch3.Error);
+                using (RawAssetHandle h = VirtualFileSystem.LoadRawFile("Data/DlDedup"))
+                {
+                    Assert.IsTrue(h.IsSucceed, h.Error);
+                    CollectionAssert.AreEqual(payload, h.ReadAllBytes());
+                }
+            }
+            finally
+            {
+                secondGate.TrySetResult();
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator DownloadHandle_RapidPauseAndResume_WaitsForCancelingTaskAndSucceeds() => UniTask.ToCoroutine(async () =>
+        {
+            // 回归：底层下载延后响应取消时，Pause() 后瞬间 Resume() 不应重新搭上即将失败的旧任务，
+            // 必须等待旧任务释放 .download 后重新下载并最终成功。
+            byte[] payload = CreateDeterministicBytes(16 * 1024, 83);
+            VFSManifest manifest = BuildManifest("2.0.0", new[]
+            {
+                ("pkg_slow_cancel", "Data/SlowCancel", "guid_slow_cancel", payload)
+            });
+            byte[] bin = manifest.ToBinary();
+            string hash = VFSUtility.ComputeMd5Hex(bin);
+
+            var enteredFirst = new UniTaskCompletionSource();
+            var allowFirstCancelExit = new UniTaskCompletionSource();
+            var slowCancelRemote = new SlowCancelRemoteSource("2.0.0", bin, hash, payload, enteredFirst, allowFirstCancelExit);
+
+            try
+            {
+                await VirtualFileSystem.InitAsync(new VFSInitOptions
+                {
+                    PlayMode = VFSPlayMode.Online,
+                    RemoteFileSource = slowCancelRemote
+                });
+
+                VFSDownloadHandle dl = VirtualFileSystem.CreateDownload("Data/SlowCancel");
+                dl.Start();
+                await enteredFirst.Task.Timeout(TimeSpan.FromSeconds(5));
+
+                // Pause 触发底层取消，但远端源停在 allowFirstCancelExit 尚未退出 inFlight；此时瞬间 Resume
+                dl.Pause();
+                dl.Resume();
+                await UniTask.Yield();
+
+                // 放行旧取消任务收尾，新请求应等待其退出后发起第二次下载并成功
+                allowFirstCancelExit.TrySetResult();
+                await dl.ToUniTask().Timeout(TimeSpan.FromSeconds(5));
+
+                Assert.IsTrue(dl.IsSucceed, $"Pause 后瞬间 Resume 应等待旧任务退出并最终成功: {dl.Error}");
+                Assert.AreEqual(2, slowCancelRemote.DownloadCallCount);
+                using (RawAssetHandle h = VirtualFileSystem.LoadRawFile("Data/SlowCancel"))
+                {
+                    Assert.IsTrue(h.IsSucceed, h.Error);
+                    CollectionAssert.AreEqual(payload, h.ReadAllBytes());
+                }
+            }
+            finally
+            {
+                allowFirstCancelExit.TrySetResult();
+            }
+        });
+
+        private sealed class SlowCancelRemoteSource : IRemoteFileSource
+        {
+            private readonly string version;
+            private readonly byte[] manifestBytes;
+            private readonly string manifestHash;
+            private readonly byte[] payload;
+            private readonly UniTaskCompletionSource enteredFirst;
+            private readonly UniTaskCompletionSource allowFirstCancelExit;
+            private int downloadCalls;
+
+            public int DownloadCallCount => downloadCalls;
+            public bool SupportsRangeResume => true;
+
+            public SlowCancelRemoteSource(
+                string version,
+                byte[] manifestBytes,
+                string manifestHash,
+                byte[] payload,
+                UniTaskCompletionSource enteredFirst,
+                UniTaskCompletionSource allowFirstCancelExit)
+            {
+                this.version = version;
+                this.manifestBytes = manifestBytes;
+                this.manifestHash = manifestHash;
+                this.payload = payload;
+                this.enteredFirst = enteredFirst;
+                this.allowFirstCancelExit = allowFirstCancelExit;
+            }
+
+            public UniTask<string> GetRemoteVersionAsync(CancellationToken ct = default) => UniTask.FromResult(version);
+            public UniTask<string> GetManifestHashAsync(VFSVersion v, CancellationToken ct = default) => UniTask.FromResult(manifestHash);
+            public UniTask<byte[]> DownloadManifestAsync(VFSVersion v, CancellationToken ct = default) => UniTask.FromResult(manifestBytes);
+
+            public async UniTask DownloadPackageAsync(
+                VFSPackageInfo package,
+                string tempSavePath,
+                IProgress<ulong> downloadedBytesProgress = null,
+                CancellationToken ct = default)
+            {
+                int call = Interlocked.Increment(ref downloadCalls);
+                if (call == 1)
+                {
+                    enteredFirst.TrySetResult();
+                    try
+                    {
+                        await UniTask.WaitUntil(() => ct.IsCancellationRequested);
+                    }
+                    finally
+                    {
+                        await allowFirstCancelExit.Task;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(tempSavePath));
+                File.WriteAllBytes(tempSavePath, payload);
+                downloadedBytesProgress?.Report((ulong)payload.Length);
+            }
+        }
+
+        private sealed class FaultInjectingStorage : IFileStorage
+        {
+            private readonly IFileStorage inner;
+            private readonly Func<VFSPackageInfo, string> getTempPathOverride;
+            private readonly Action<HashSet<string>> clearAllOverride;
+
+            public FaultInjectingStorage(
+                IFileStorage inner,
+                Func<VFSPackageInfo, string> getTempPathOverride = null,
+                Action<HashSet<string>> clearAllOverride = null)
+            {
+                this.inner = inner;
+                this.getTempPathOverride = getTempPathOverride;
+                this.clearAllOverride = clearAllOverride;
+            }
+
+            public bool TryReadPersistentManifest(out byte[] bytes, out string hash) => inner.TryReadPersistentManifest(out bytes, out hash);
+            public bool TryReadPersistentManifest(string resVersion, out byte[] bytes, out string hash) => inner.TryReadPersistentManifest(resVersion, out bytes, out hash);
+            public UniTask<VFSManifestReadResult> ReadBuildInManifestAsync(CancellationToken ct = default) => inner.ReadBuildInManifestAsync(ct);
+            public void WritePersistentManifest(string resVersion, byte[] bytes, string hash) => inner.WritePersistentManifest(resVersion, bytes, hash);
+            public void WritePersistentManifest(string resVersion, byte[] bytes, string hash, bool updateVersionPointer) => inner.WritePersistentManifest(resVersion, bytes, hash, updateVersionPointer);
+            public void DeletePersistentManifest() => inner.DeletePersistentManifest();
+            public bool TryResolveLocalPackage(VFSPackageInfo package, out string filePath, out bool isPersistent) => inner.TryResolveLocalPackage(package, out filePath, out isPersistent);
+            public bool IsLocalPackageVerifiedFast(VFSPackageInfo package, out string filePath, out bool isPersistent) => inner.IsLocalPackageVerifiedFast(package, out filePath, out isPersistent);
+            public void InvalidateVerifiedPackage(VFSPackageInfo package, bool deleteCorruptedPersistentFile = false) => inner.InvalidateVerifiedPackage(package, deleteCorruptedPersistentFile);
+            public void FlushVerifiedCache() => inner.FlushVerifiedCache();
+            public bool AreAllPackagesLocallyPresent(VFSManifest manifest, out string missingDetail) => inner.AreAllPackagesLocallyPresent(manifest, out missingDetail);
+            public bool VerifyLocalPackageSync(VFSPackageInfo package, string filePath, bool isPersistent) => inner.VerifyLocalPackageSync(package, filePath, isPersistent);
+            public UniTask<bool> VerifyLocalPackageAsync(VFSPackageInfo package, string filePath, bool isPersistent, CancellationToken ct = default) => inner.VerifyLocalPackageAsync(package, filePath, isPersistent, ct);
+            public UniTask<string> CommitDownloadedPackageAsync(VFSPackageInfo package, string tempFilePath, CancellationToken ct = default) => inner.CommitDownloadedPackageAsync(package, tempFilePath, ct);
+            public string GetTempDownloadPath(VFSPackageInfo package) => getTempPathOverride != null ? getTempPathOverride(package) : inner.GetTempDownloadPath(package);
+            public void CleanUnusedPersistentFiles(VFSManifest activeManifest, HashSet<string> protectedPackageFileNames = null) => inner.CleanUnusedPersistentFiles(activeManifest, protectedPackageFileNames);
+            public ulong GetPersistentCacheSizeBytes() => inner.GetPersistentCacheSizeBytes();
+            public void ClearAllPersistentCache(HashSet<string> protectedPackageFileNames = null)
+            {
+                if (clearAllOverride != null)
+                    clearAllOverride(protectedPackageFileNames);
+                else
+                    inner.ClearAllPersistentCache(protectedPackageFileNames);
+            }
+        }
+
+        private sealed class ControlledRetryRemoteSource : IRemoteFileSource
+        {
+            private readonly string version;
+            private readonly byte[] manifestBytes;
+            private readonly string manifestHash;
+            private readonly byte[] payload;
+            private readonly UniTaskCompletionSource secondGate;
+            private int downloadCalls;
+
+            public int DownloadCallCount => downloadCalls;
+            public bool SupportsRangeResume => true;
+
+            public ControlledRetryRemoteSource(string version, byte[] manifestBytes, string manifestHash, byte[] payload, UniTaskCompletionSource secondGate)
+            {
+                this.version = version;
+                this.manifestBytes = manifestBytes;
+                this.manifestHash = manifestHash;
+                this.payload = payload;
+                this.secondGate = secondGate;
+            }
+
+            public UniTask<string> GetRemoteVersionAsync(CancellationToken ct = default) => UniTask.FromResult(version);
+            public UniTask<string> GetManifestHashAsync(VFSVersion v, CancellationToken ct = default) => UniTask.FromResult(manifestHash);
+            public UniTask<byte[]> DownloadManifestAsync(VFSVersion v, CancellationToken ct = default) => UniTask.FromResult(manifestBytes);
+
+            public async UniTask DownloadPackageAsync(
+                VFSPackageInfo package,
+                string tempSavePath,
+                IProgress<ulong> downloadedBytesProgress = null,
+                CancellationToken ct = default)
+            {
+                int call = Interlocked.Increment(ref downloadCalls);
+                if (call == 1)
+                {
+                    await UniTask.Yield(PlayerLoopTiming.Update);
+                    throw new IOException("first_attempt_async_failure");
+                }
+
+                await secondGate.Task.AttachExternalCancellation(ct);
+                Directory.CreateDirectory(Path.GetDirectoryName(tempSavePath));
+                File.WriteAllBytes(tempSavePath, payload);
+                downloadedBytesProgress?.Report((ulong)payload.Length);
+            }
+        }
+
         // =====================================================================
         // 测试辅助方法与内置本地真实 HTTP 测试服务器（支持 206 Range & 200 非 Range 切换）
         // =====================================================================

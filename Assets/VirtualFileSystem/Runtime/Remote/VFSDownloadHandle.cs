@@ -19,6 +19,7 @@ namespace Nova.VFS
         private readonly List<CancellationTokenSource> activeAttemptCts = new List<CancellationTokenSource>();
         private readonly Func<VFSPackageInfo, IProgress<ulong>, CancellationToken, UniTask<string>> ensurePackageLocalFunc;
         private readonly Func<bool> supportsRangeResumeGetter;
+        private readonly Func<VFSDownloadHandle, bool> onStartingCallback;
         private readonly CancellationTokenSource cancelCts = new CancellationTokenSource();
         private readonly VFSSharedAsyncGate completionGate = new VFSSharedAsyncGate();
         private readonly ulong[] perPackageDownloaded;
@@ -78,12 +79,14 @@ namespace Nova.VFS
             List<VFSPackageInfo> packages,
             Func<VFSPackageInfo, IProgress<ulong>, CancellationToken, UniTask<string>> ensurePackageLocalFunc,
             int maxBatchConcurrency = 4,
-            Func<bool> supportsRangeResumeGetter = null)
+            Func<bool> supportsRangeResumeGetter = null,
+            Func<VFSDownloadHandle, bool> onStartingCallback = null)
         {
             targetPackages = packages ?? new List<VFSPackageInfo>();
             this.ensurePackageLocalFunc = ensurePackageLocalFunc ?? throw new ArgumentNullException(nameof(ensurePackageLocalFunc));
             this.maxBatchConcurrency = Math.Max(1, maxBatchConcurrency);
             this.supportsRangeResumeGetter = supportsRangeResumeGetter;
+            this.onStartingCallback = onStartingCallback;
             perPackageDownloaded = new ulong[targetPackages.Count];
 
             ulong sum = 0;
@@ -100,6 +103,12 @@ namespace Nova.VFS
         {
             if (started || IsDone)
                 return;
+
+            if (onStartingCallback != null && !onStartingCallback(this))
+            {
+                Finish(VFSStatus.Canceled, "VFS 下载管理器已关闭。");
+                return;
+            }
 
             started = true;
             Status = VFSStatus.Loading;
@@ -340,11 +349,17 @@ namespace Nova.VFS
             resumeSignal?.TrySetResult();
             resumeSignal = null;
             cancelCts.Dispose();
-            completionGate.Complete();
 
             Action<VFSDownloadHandle> callback = Completed;
             Completed = null;
-            callback?.Invoke(this);
+            try
+            {
+                callback?.Invoke(this);
+            }
+            finally
+            {
+                completionGate.Complete();
+            }
         }
 
         private sealed class AttemptProgress : IProgress<ulong>

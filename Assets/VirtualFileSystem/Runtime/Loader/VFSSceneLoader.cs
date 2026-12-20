@@ -22,6 +22,7 @@ namespace Nova.VFS
             public int HandleGeneration;
             public Scene LoadedScene;
             public string SceneName;
+            public string ScenePath;
             public VFSStatus Status = VFSStatus.Loading;
             public bool IsReleased;
             public CancellationTokenSource LoadCts;
@@ -30,7 +31,8 @@ namespace Nova.VFS
             public SceneEntry(VFSAssetInfo info)
             {
                 Info = info;
-                SceneName = Path.GetFileNameWithoutExtension(info.UnityAssetPath);
+                ScenePath = VFSUtility.NormalizeUnityPath(info.UnityAssetPath);
+                SceneName = Path.GetFileNameWithoutExtension(ScenePath);
             }
         }
 
@@ -67,11 +69,11 @@ namespace Nova.VFS
 
             try
             {
-                Scene loadedScene = SceneManager.LoadScene(sceneEntry.SceneName, parameters);
+                Scene loadedScene = SceneManager.LoadScene(sceneEntry.ScenePath, parameters);
                 if (!loadedScene.IsValid())
                 {
                     ReleaseSceneEntry(sceneEntry);
-                    return FailedSceneSync($"场景同步加载失败: {sceneEntry.SceneName}");
+                    return FailedSceneSync($"场景同步加载失败: {sceneEntry.ScenePath}");
                 }
 
                 sceneEntry.LoadedScene = loadedScene;
@@ -201,6 +203,12 @@ namespace Nova.VFS
                 if (isShutdown || sceneEntry.IsReleased || isCancelRequested())
                 {
                     sceneEntry.Status = VFSStatus.Canceled;
+                    if (sceneEntry.HandleState != null &&
+                        sceneEntry.HandleState.IsValid(sceneEntry.HandleGeneration) &&
+                        !sceneEntry.HandleState.IsDone)
+                    {
+                        sceneEntry.HandleState.MarkCanceled(isShutdown ? "VFS 已关闭。" : null);
+                    }
                     ReleaseSceneEntry(sceneEntry);
                     return;
                 }
@@ -210,9 +218,9 @@ namespace Nova.VFS
                     sceneEntry.HeldPackages.Add(pinnedEntries[i]);
                 ownershipTransferred = true;
 
-                AsyncOperation op = SceneManager.LoadSceneAsync(sceneEntry.SceneName, parameters);
+                AsyncOperation op = SceneManager.LoadSceneAsync(sceneEntry.ScenePath, parameters);
                 if (op == null)
-                    throw new InvalidOperationException($"Unity 无法启动场景加载: {sceneEntry.SceneName}");
+                    throw new InvalidOperationException($"Unity 无法启动场景加载: {sceneEntry.ScenePath}");
 
                 setUnityOp(op);
                 op.allowSceneActivation = getAllowActivation();
@@ -231,11 +239,17 @@ namespace Nova.VFS
                 sceneEntry.UnitySceneOp = null;
                 if (isShutdown)
                 {
+                    if (sceneEntry.HandleState != null &&
+                        sceneEntry.HandleState.IsValid(sceneEntry.HandleGeneration) &&
+                        !sceneEntry.HandleState.IsDone)
+                    {
+                        sceneEntry.HandleState.MarkCanceled("VFS 已关闭。");
+                    }
                     ReleaseSceneEntry(sceneEntry);
                     return;
                 }
 
-                Scene loaded = FindNewlyLoadedScene(sceneEntry.SceneName);
+                Scene loaded = FindNewlyLoadedScene(sceneEntry.ScenePath, sceneEntry.SceneName);
                 sceneEntry.LoadedScene = loaded;
 
                 if (isCancelRequested())
@@ -283,7 +297,7 @@ namespace Nova.VFS
             }
         }
 
-        private Scene FindNewlyLoadedScene(string sceneName)
+        private Scene FindNewlyLoadedScene(string scenePath, string sceneName)
         {
             var trackedHandles = new HashSet<int>();
             for (int i = 0; i < scenes.Count; i++)
@@ -292,16 +306,21 @@ namespace Nova.VFS
                     trackedHandles.Add(scenes[i].LoadedScene.handle);
             }
 
+            // 优先按完整 UnityAssetPath 精确匹配，避免跨目录同名场景歧义
             for (int i = SceneManager.sceneCount - 1; i >= 0; i--)
             {
                 Scene candidate = SceneManager.GetSceneAt(i);
                 if (candidate.IsValid() &&
-                    string.Equals(candidate.name, sceneName, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(VFSUtility.NormalizeUnityPath(candidate.path), scenePath, StringComparison.OrdinalIgnoreCase) &&
                     !trackedHandles.Contains(candidate.handle))
                 {
                     return candidate;
                 }
             }
+
+            Scene byPath = SceneManager.GetSceneByPath(scenePath);
+            if (byPath.IsValid())
+                return byPath;
 
             return SceneManager.GetSceneByName(sceneName);
         }
@@ -357,6 +376,8 @@ namespace Nova.VFS
                 }
                 if (s.UnitySceneOp != null && !s.UnitySceneOp.allowSceneActivation)
                     s.UnitySceneOp.allowSceneActivation = true;
+                if (s.HandleState != null && s.HandleState.IsValid(s.HandleGeneration) && !s.HandleState.IsDone)
+                    s.HandleState.MarkCanceled("VFS 已关闭。");
                 ReleaseSceneEntry(s);
             }
             scenes.Clear();

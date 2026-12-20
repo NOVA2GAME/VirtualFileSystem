@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.1.1-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.1.2-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -138,7 +138,7 @@ https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSyste
 如需锁定特定版本标签、分支或提交，在末尾追加 `#<tag-or-branch>`：
 
 ```text
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.1
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.2
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -148,7 +148,7 @@ https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSyste
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.1"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.1.2"
   }
 }
 ```

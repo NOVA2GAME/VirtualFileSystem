@@ -20,6 +20,8 @@ namespace Nova.VFS
             public readonly VFSSharedAsyncGate<string> Gate = new VFSSharedAsyncGate<string>();
             public int ConsumerCount;
             public ulong LatestDownloadedBytes;
+            public bool IsCanceling;
+            public bool IsCompleted;
         }
 
         private readonly IFileStorage storage;
@@ -28,6 +30,9 @@ namespace Nova.VFS
         private readonly int maxBatchConcurrency;
         private readonly Dictionary<string, SharedDownloadTask> inFlight =
             new Dictionary<string, SharedDownloadTask>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<VFSDownloadHandle> activeBatchHandles = new List<VFSDownloadHandle>();
+        private VFSSharedAsyncGate clearCacheGate;
+        private int activeClearCacheCount;
 
         private bool isShutdown;
 
@@ -84,6 +89,36 @@ namespace Nova.VFS
             if (!CanDownload)
                 throw new FileNotFoundException($"本地资源包缺失或校验失败（当前模式不允许远端下载）: {package.FileName}");
 
+            // 若当前正执行 ClearAllCacheAsync 后台清理，先等待清理完成再启动新下载，防止新断点被清理线程误删
+            while (clearCacheGate != null)
+            {
+                await clearCacheGate.WaitAsync(ct);
+                if (isShutdown)
+                    throw new OperationCanceledException("VFS 下载管理器已关闭。");
+            }
+
+            // 若同包存在正在取消退出的旧任务，先等待其彻底退出释放 .download 临时文件后再建新任务，
+            // 避免瞬间 Pause -> Resume 误加入即将取消的旧任务或并发写同一临时文件
+            while (inFlight.TryGetValue(package.FileName, out SharedDownloadTask canceling) && canceling.IsCanceling)
+            {
+                try
+                {
+                    string completedPath = await canceling.Gate.WaitAsync(ct);
+                    if (!string.IsNullOrEmpty(completedPath))
+                        return completedPath;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                }
+
+                if (isShutdown)
+                    throw new OperationCanceledException("VFS 下载管理器已关闭。");
+            }
+
             // 2. 加入或创建共享下载任务
             if (!inFlight.TryGetValue(package.FileName, out SharedDownloadTask shared))
             {
@@ -111,8 +146,11 @@ namespace Nova.VFS
                     shared.ProgressListeners.Remove(downloadedBytesProgress);
 
                 shared.ConsumerCount--;
-                if (shared.ConsumerCount <= 0 && !shared.SharedCts.IsCancellationRequested)
+                if (shared.ConsumerCount <= 0 && !shared.IsCompleted && !shared.SharedCts.IsCancellationRequested)
+                {
+                    shared.IsCanceling = true;
                     shared.SharedCts.Cancel();
+                }
             }
 
             try
@@ -152,47 +190,119 @@ namespace Nova.VFS
                 }
             }
 
-            return new VFSDownloadHandle(pending, EnsurePackageLocalAsync, maxBatchConcurrency, () => SupportsRangeResume);
+            return new VFSDownloadHandle(
+                pending,
+                EnsurePackageLocalAsync,
+                maxBatchConcurrency,
+                () => SupportsRangeResume,
+                onStartingCallback: RegisterStartedBatchHandle);
+        }
+
+        private bool RegisterStartedBatchHandle(VFSDownloadHandle handle)
+        {
+            if (isShutdown)
+                return false;
+
+            activeBatchHandles.Add(handle);
+            handle.Completed += h => activeBatchHandles.Remove(h);
+            return true;
+        }
+
+        public void BeginCacheClearBarrier()
+        {
+            activeClearCacheCount++;
+            if (clearCacheGate == null)
+                clearCacheGate = new VFSSharedAsyncGate();
+        }
+
+        public void EndCacheClearBarrier()
+        {
+            if (activeClearCacheCount > 0)
+                activeClearCacheCount--;
+            if (activeClearCacheCount == 0 && clearCacheGate != null)
+            {
+                VFSSharedAsyncGate gate = clearCacheGate;
+                clearCacheGate = null;
+                gate.Complete();
+            }
+        }
+
+        public void CollectInFlightPackageFileNames(HashSet<string> target)
+        {
+            if (target == null)
+                return;
+
+            foreach (KeyValuePair<string, SharedDownloadTask> kvp in inFlight)
+            {
+                if (!kvp.Value.IsCompleted)
+                    target.Add(kvp.Key);
+            }
         }
 
         public void Shutdown()
         {
             isShutdown = true;
+
+            VFSDownloadHandle[] batches = activeBatchHandles.ToArray();
+            activeBatchHandles.Clear();
+            for (int i = 0; i < batches.Length; i++)
+            {
+                try
+                {
+                    batches[i].Cancel();
+                }
+                catch (Exception ex)
+                {
+                    UnityEngine.Debug.LogException(ex);
+                }
+            }
+
             foreach (SharedDownloadTask shared in inFlight.Values)
             {
-                if (!shared.SharedCts.IsCancellationRequested)
+                if (!shared.IsCompleted && !shared.SharedCts.IsCancellationRequested)
                     shared.SharedCts.Cancel();
             }
             inFlight.Clear();
+
+            VFSSharedAsyncGate gate = clearCacheGate;
+            clearCacheGate = null;
+            activeClearCacheCount = 0;
+            gate?.Complete();
         }
 
         private async UniTaskVoid ExecuteSharedDownloadAsync(VFSPackageInfo package, SharedDownloadTask shared)
         {
-            string tempPath = storage.GetTempDownloadPath(package);
-            var sharedProgress = new DirectProgress(bytes =>
-            {
-                shared.LatestDownloadedBytes = bytes;
-                for (int i = 0; i < shared.ProgressListeners.Count; i++)
-                    shared.ProgressListeners[i].Report(bytes);
-            });
-
+            string finalPath = null;
+            Exception failure = null;
             try
             {
+                string tempPath = storage.GetTempDownloadPath(package);
+                var sharedProgress = new DirectProgress(bytes =>
+                {
+                    shared.LatestDownloadedBytes = bytes;
+                    for (int i = 0; i < shared.ProgressListeners.Count; i++)
+                        shared.ProgressListeners[i].Report(bytes);
+                });
+
                 await remoteSource.DownloadPackageAsync(package, tempPath, sharedProgress, shared.SharedCts.Token);
-                string finalPath = await storage.CommitDownloadedPackageAsync(package, tempPath, shared.SharedCts.Token);
-                inFlight.Remove(package.FileName);
-                shared.Gate.Complete(finalPath);
+                finalPath = await storage.CommitDownloadedPackageAsync(package, tempPath, shared.SharedCts.Token);
             }
             catch (Exception ex)
             {
-                inFlight.Remove(package.FileName);
-                shared.Gate.Fail(ex);
+                failure = ex;
             }
             finally
             {
-                inFlight.Remove(package.FileName);
+                shared.IsCompleted = true;
+                if (inFlight.TryGetValue(package.FileName, out SharedDownloadTask current) && ReferenceEquals(current, shared))
+                    inFlight.Remove(package.FileName);
                 shared.SharedCts.Dispose();
             }
+
+            if (failure != null)
+                shared.Gate.Fail(failure);
+            else
+                shared.Gate.Complete(finalPath);
         }
 
         private sealed class DirectProgress : IProgress<ulong>

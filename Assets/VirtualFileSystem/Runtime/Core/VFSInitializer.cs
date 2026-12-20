@@ -88,20 +88,26 @@ namespace Nova.VFS
                     VFSDownloadHandle dl = updateDlMgr.CreateBatchDownload(new List<VFSPackageInfo>(remoteManifest.Packages));
                     if (dl.PendingPackageCount > 0)
                     {
-                        if (options.OnWeakOnlineUpdateAsync != null)
+                        using (ct.Register(() => dl.Cancel()))
                         {
-                            await options.OnWeakOnlineUpdateAsync(dl);
-                            if (!dl.IsDone)
+                            if (options.OnWeakOnlineUpdateAsync != null)
+                            {
+                                await options.OnWeakOnlineUpdateAsync(dl);
+                                ct.ThrowIfCancellationRequested();
+                                if (!dl.IsDone)
+                                {
+                                    dl.Start();
+                                    await dl.ToUniTask(ct);
+                                }
+                            }
+                            else
                             {
                                 dl.Start();
                                 await dl.ToUniTask(ct);
                             }
                         }
-                        else
-                        {
-                            dl.Start();
-                            await dl.ToUniTask(ct);
-                        }
+
+                        ct.ThrowIfCancellationRequested();
 
                         if (!dl.IsSucceed)
                         {
@@ -118,6 +124,17 @@ namespace Nova.VFS
                 }
 
                 storage.FlushVerifiedCache();
+
+                // 最终提交门禁：确认远端清单内每个包都具备合法随包副本或已通过认证的持久化副本，杜绝未修复坏包提交到 version.txt
+                for (int i = 0; i < remoteManifest.Packages.Count; i++)
+                {
+                    VFSPackageInfo pkg = remoteManifest.Packages[i];
+                    if (!storage.IsLocalPackageVerifiedFast(pkg, out _, out _))
+                    {
+                        throw new IOException(
+                            $"WeakOnline 提交前完整性门禁未通过：资源包 '{pkg.FileName}' 未处于已验证就绪状态，已中止切换新版本。");
+                    }
+                }
 
                 // 仅当全部新包本地齐全且校验通过后，才原子写入新清单并切换 version.txt（不自动删除旧包，由业务按需调用 ClearUnusedCacheAsync）
                 bool activePointerAlreadyMatches =
@@ -244,8 +261,13 @@ namespace Nova.VFS
                     bool valid = await storage.VerifyLocalPackageAsync(item.pkg, item.path, isPersistent: true, ct);
                     if (!valid)
                     {
-                        Debug.LogWarning($"[VFS] WeakOnline 启动完整性校验发现损坏持久化包 '{item.pkg.FileName}'，已移除损坏副本并准备重新获取。");
                         storage.InvalidateVerifiedPackage(item.pkg, deleteCorruptedPersistentFile: true);
+                        if (File.Exists(item.path))
+                        {
+                            throw new IOException(
+                                $"WeakOnline 启动完整性校验发现损坏持久化包 '{item.pkg.FileName}' 且无法移除（可能为只读或被占用），已中止更新并回退旧版。");
+                        }
+                        Debug.LogWarning($"[VFS] WeakOnline 启动完整性校验发现损坏持久化包 '{item.pkg.FileName}'，已移除损坏副本并准备重新获取。");
                     }
                 }
             }

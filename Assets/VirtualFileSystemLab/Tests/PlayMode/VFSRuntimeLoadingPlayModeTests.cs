@@ -670,8 +670,11 @@ namespace Nova.VFS.Tests.PlayMode
                     await UniTask.Yield();
                 Assert.GreaterOrEqual(suspended.Progress, 0.9f, "Additive 场景应已挂起至原生加载 0.9 阶段。");
 
-                // 挂起期间直接 Shutdown
+                // 挂起期间直接 Shutdown：在途 AsyncSceneHandle 必须立即转为 Canceled/IsDone，await 不得永久挂起
                 Assert.DoesNotThrow(() => VirtualFileSystem.Shutdown());
+                Assert.IsTrue(suspended.IsDone, "Shutdown 后在途 AsyncSceneHandle.IsDone 必须为 true，不能永久停在 Loading。");
+                Assert.AreEqual(VFSStatus.Canceled, suspended.Status, "Shutdown 后在途 AsyncSceneHandle 状态应为 Canceled。");
+                await suspended;
 
                 // 等待被放行的原生场景操作完成，确认 Unity 场景队列未卡死
                 float settleDeadline = Time.realtimeSinceStartup + 5f;
@@ -703,6 +706,40 @@ namespace Nova.VFS.Tests.PlayMode
                 if (leftoverB.IsValid() && leftoverB.isLoaded && SceneManager.sceneCount > 1)
                     await SceneManager.UnloadSceneAsync(leftoverB);
             }
+        });
+
+        [UnityTest]
+        public IEnumerator Shutdown_DuringSceneDependencyLoading_MarksHandleCanceledWithoutHanging() => UniTask.ToCoroutine(async () =>
+        {
+            // v1.1.2 回归：场景加载尚在依赖包异步校验阶段时调用 Shutdown()，
+            // 在途 AsyncSceneHandle 必须立即完成为 Canceled，await 绝不永久挂起。
+            var gate = new UniTaskCompletionSource();
+            var inner = new WindowsFileStorage();
+            bool enteredScenePkgVerify = false;
+
+            var intercepted = new InterceptingStorage(inner, async (pkg, path, isPersistent, ct) =>
+            {
+                if (pkg.PackageType == VFSPackageType.SceneBundle)
+                {
+                    enteredScenePkgVerify = true;
+                    await gate.Task.AttachExternalCancellation(ct);
+                }
+                return await inner.VerifyLocalPackageAsync(pkg, path, isPersistent, ct);
+            });
+
+            VirtualFileSystem.CustomStorageFactory = () => intercepted;
+            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+
+            AsyncSceneHandle sceneHandle = VirtualFileSystem.LoadSceneAsync("TestVFS/VFS_LevelB", LoadSceneMode.Additive);
+            float deadline = Time.realtimeSinceStartup + 5f;
+            while (!enteredScenePkgVerify && Time.realtimeSinceStartup < deadline)
+                await UniTask.Yield();
+            Assert.IsTrue(enteredScenePkgVerify, "应已停留在 SceneBundle 依赖包异步校验阶段。");
+
+            VirtualFileSystem.Shutdown();
+            Assert.IsTrue(sceneHandle.IsDone, "依赖加载阶段 Shutdown 后 AsyncSceneHandle 必须立刻 IsDone。");
+            Assert.AreEqual(VFSStatus.Canceled, sceneHandle.Status);
+            await sceneHandle;
         });
     }
 }

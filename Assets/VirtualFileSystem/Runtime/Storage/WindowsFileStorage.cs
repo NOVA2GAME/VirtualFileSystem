@@ -334,12 +334,15 @@ namespace Nova.VFS
                 activeManifest.Version
             };
 
-            // 若持久化离线指针 version.txt 指向与当前活动清单不同的版本（例如 Online 运行 v3 而离线完整版本仍为 v2），
-            // 必须一并保留该离线版本的清单目录与其引用的全部 .pkg，避免清缓存后断网无法回退；
-            // 若 version.txt 存在但格式无效或对应离线清单不可读，采用 Fail-Closed 策略中止清理防止误删。
+            // 检查持久化离线指针 version.txt：
+            // - 若对应离线清单与当前 activeManifest 属于同一 AppVersion，则一并保留其清单目录与引用 .pkg；
+            // - 若对应离线清单属于已失效的旧 AppVersion（即使 ResVersion 碰巧同名），不予保留并清除悬空 version.txt；
+            // - 若 version.txt 无效或对应持久化清单不可读，采用 Fail-Closed 策略中止清理防止误删。
             if (TryReadVersionPointer(VFSPaths.PersistentVersionFilePath, out string offlineVersion, out bool versionFileExisted))
             {
-                if (!string.Equals(offlineVersion, activeManifest.Version, StringComparison.OrdinalIgnoreCase))
+                bool sameResVersion = string.Equals(offlineVersion, activeManifest.Version, StringComparison.OrdinalIgnoreCase);
+                string offlineDir = VFSPaths.GetPersistentManifestDirectory(offlineVersion);
+                if (!sameResVersion || Directory.Exists(offlineDir))
                 {
                     if (!TryReadPersistentManifest(offlineVersion, out byte[] offlineBytes, out _))
                     {
@@ -360,11 +363,20 @@ namespace Nova.VFS
                         return;
                     }
 
-                    preservedVersions.Add(offlineVersion);
-                    if (!string.IsNullOrEmpty(offlineManifest.Version))
-                        preservedVersions.Add(offlineManifest.Version);
-                    for (int i = 0; i < offlineManifest.Packages.Count; i++)
-                        validFileNames.Add(offlineManifest.Packages[i].FileName);
+                    if (string.Equals(offlineManifest.AppVersion, activeManifest.AppVersion, StringComparison.OrdinalIgnoreCase))
+                    {
+                        preservedVersions.Add(offlineVersion);
+                        if (!string.IsNullOrEmpty(offlineManifest.Version))
+                            preservedVersions.Add(offlineManifest.Version);
+                        for (int i = 0; i < offlineManifest.Packages.Count; i++)
+                            validFileNames.Add(offlineManifest.Packages[i].FileName);
+                    }
+                    else
+                    {
+                        // 离线指针属于已失效的旧 AppVersion 大版本（含同 ResVersion 场景）：不保留旧清单与旧包，并清除悬空 version.txt
+                        preservedVersions.Remove(offlineVersion);
+                        SafeDeleteFile(VFSPaths.PersistentVersionFilePath);
+                    }
                 }
             }
             else if (versionFileExisted)
@@ -468,7 +480,18 @@ namespace Nova.VFS
             {
                 string[] tempFiles = Directory.GetFiles(VFSPaths.PersistentDownloadsDirectory);
                 for (int i = 0; i < tempFiles.Length; i++)
+                {
+                    string fileName = Path.GetFileName(tempFiles[i]);
+                    string pkgFileName = fileName.EndsWith(VFSPaths.DownloadTempExtension, StringComparison.OrdinalIgnoreCase)
+                        ? fileName.Substring(0, fileName.Length - VFSPaths.DownloadTempExtension.Length)
+                        : fileName;
+                    if (protectedPackageFileNames != null &&
+                        (protectedPackageFileNames.Contains(fileName) || protectedPackageFileNames.Contains(pkgFileName)))
+                    {
+                        continue;
+                    }
                     SafeDeleteFile(tempFiles[i]);
+                }
             }
 
             if (remaining.Count == 0)
@@ -719,10 +742,6 @@ namespace Nova.VFS
                             return;
                         }
                         catch (PlatformNotSupportedException)
-                        {
-                            File.Delete(destinationPath);
-                        }
-                        catch (IOException) when (attempt == maxAttempts)
                         {
                             File.Delete(destinationPath);
                         }

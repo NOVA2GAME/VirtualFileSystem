@@ -5,6 +5,19 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-20
+
+### Fixed
+- **修复 `Shutdown()` 期间在途 `AsyncSceneHandle` 永久挂起**：`VFSSceneLoader.Shutdown()` 与 `EditorAssetDatabaseBackend.Shutdown()` 现会主动将所有在途场景句柄标记为 `Canceled`，避免 `await handle` 永久阻塞。
+- **修复跨 `AppVersion` 升级后旧缓存滞留**：`WindowsFileStorage.CleanUnusedPersistentFiles` 仅在离线 `version.txt` 对应清单与当前 `activeManifest.AppVersion` 匹配时保留该离线版本，跨大版本失效的旧清单、旧包及悬空 `version.txt` 可由 `ClearUnusedCacheAsync()` 正常回收。
+- **补齐在途下载缓存清理保护**：`RuntimeBundleBackend.ClearUnusedCacheAsync()` / `ClearAllCacheAsync()` 将 `VFSDownloadManager` 的在途下载包纳入保护集合，避免清理 `Downloads/` 时误删正在写入的 `.download` 临时文件。
+- **修复 `VFSDownloadManager` 同步失败/并发结束路径的 CTS 释放竞态、临时路径异常挂起与秒恢复竞态**：`GetTempDownloadPath` 纳入 `try` 块防止目录创建失败导致等待者永久挂起；完成态先置 `IsCompleted = true`、按任务实例引用移除 `inFlight` 并释放 `SharedCts` 后再通知 `Gate`，杜绝同步回调立即重试同包时误删新任务；为正在取消退出的任务增加 `IsCanceling` 等待机制，防止 `Pause()` 后瞬间 `Resume()` 误加入即将取消的旧任务。
+- **强化 `WeakOnline` 坏包无法移除与指针替换失败时的 Fail-Closed 保护**：校验发现损坏持久化包但无法删除时立刻中止更新并回退旧版；提交 `version.txt` 前对全清单执行 `IsLocalPackageVerifiedFast` 门禁；`WindowsFileStorage.ReplaceFile` 移除末次重试“先删旧目标再移动”的破坏性降级，确保替换失败时完整保留旧 `version.txt`；`OnWeakOnlineUpdateAsync` 回调绑定初始化 `CancellationToken`，外部 `Shutdown()` 可立刻唤醒暂停批次并复位初始化态。
+- **修复暂停中的批量下载遇 `Shutdown()` 挂起、回调异常隔离与清理缓存并发门闩**：`VFSDownloadManager` 仅在首次 `Start()` 时登记活跃 `VFSDownloadHandle`（拦截 `Shutdown()` 后的延迟启动、避免未启动句柄累积），`Shutdown()` 时以 `try/catch` 隔离业务 `Completed` 回调异常并唤醒全部暂停批次；`ClearAllCacheAsync()` 增加清理门闩使新下载等待清理结束再建断点。
+- **完善跨 `AppVersion` 同 `ResVersion` 清理**：大版本升级且新旧复用相同 `ResVersion` 时，`CleanUnusedPersistentFiles` 仍校验持久化清单的 `AppVersion`，自动回收旧大版本清单、包体与悬空 `version.txt`。
+- **修复 `HandleState` 与 `VFSDownloadHandle` 完成通知顺序**：调整 `CompleteAndNotify()` 与 `Finish()` 先触发 `OnCompleted` / `Completed` 回调再唤醒 `await` 门闩，确保完成回调始终早于 `await` 恢复（不因 `using` 提前释放而丢失回调）。
+- **消除跨目录同名场景加载歧义**：`VFSSceneLoader` 改为按完整 `UnityAssetPath` 调用 `SceneManager.LoadScene` / `LoadSceneAsync` 并按 `Scene.path` 精确匹配，与 `EditorAssetDatabaseBackend` 保持一致。
+
 ## [1.1.1] - 2026-12-20
 
 ### Fixed

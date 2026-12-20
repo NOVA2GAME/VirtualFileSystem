@@ -158,7 +158,7 @@ flowchart TD
 - **下载、内存与缓存运维**：
   - 预下载：`CreateDownload(...)` / `CreateDownloadByPrefix(...)` / `CreateDownloadAll()` → `VFSDownloadHandle`（支持 `Start()` 前读 `TotalBytes` / `PendingPackageCount`，运行期 `Pause()` / `Resume()` / `Cancel()` / `Progress` / `SpeedBytesPerSecond`；速率自动扣除暂停时长并在完成后冻结，并发失败时安全等待所有 Worker 退出后再释放 CTS）。
   - 内存回收：引用归零不立即销毁；按需调用 `UnloadUnusedAsync(unloadUnityUnusedAssets)`（不强制 `GC.Collect()`）；配置 `IdleUnloadDelaySeconds > 0` 时由框架内置轻量异步轮询自动回收零引用包（轮询间隔自适应 `[0.1s, 5.0s]`，零回收项时零 GC，同时保留 `TickIdleUnload` 手动触发入口）。
-  - 磁盘缓存运维：`GetPersistentCacheSizeBytes()`、`ClearUnusedCacheAsync()`（清理非当前清单与离线 `version.txt` 指针引用的 `.pkg`、残留 `.download` 与过期 `Manifest/<oldVer>/`，跳过锁定包；离线 `version.txt` 对应清单不可读时采用 Fail-Closed 策略中止清理防误删）、`ClearAllCacheAsync()`。
+  - 磁盘缓存运维：`GetPersistentCacheSizeBytes()`、`ClearUnusedCacheAsync()`（清理非当前清单及同 `AppVersion` 离线 `version.txt` 指针引用的 `.pkg`、残留 `.download` 与过期 `Manifest/<oldVer>/`，跳过锁定及在途下载包；离线清单不可读时采用 Fail-Closed 策略中止清理，跨 `AppVersion` 失效旧版正常回收）、`ClearAllCacheAsync()`（保护锁定与在途下载包）。
   - 运行时诊断：`CaptureDiagnosticsSnapshot()` + 游戏内零常驻开销 `VFSRuntimeMonitor`（`F9` 唤起）。
 
 ### 5.2 三模式边界、不自动删旧包与下载暂停策略
@@ -201,13 +201,13 @@ Assets/VirtualFileSystemLab/                    # 验证工程与回归套件（
 ├── Editor/                                     # Nova.VirtualFileSystem.TestFixtures.Editor（VFSPlayerValidationBuild）
 └── Tests/
     ├── EditMode/                               # Nova.VirtualFileSystem.Tests.EditMode（37 条用例 + VFSPlayModeBuildSetup）
-    └── PlayMode/                               # Nova.VirtualFileSystem.Tests.PlayMode（34 条用例）
+    └── PlayMode/                               # Nova.VirtualFileSystem.Tests.PlayMode（49 条用例）
 ```
 
 ### 三层回归防线
 1. **离线编译与契约门禁（`Tools/Test-VFSSource.ps1`）**：校验全部 6 个程序集 + Player 条件编译 0 错误，以及 7/7 公开 API 与句柄编译期契约。
 2. **EditMode（37 条）**：覆盖确定性二进制清单与双表索引、`AppVersion`/`ResVersion` 校验与 UTF-8 XML 报告、`VFSAssetReference` 种类相等性、扁平 XML 与 `ReferenceFolder` 增量相关性过滤、重名检测、分包精准边界/SCC 原子破环与终态 DAG 门禁/顺序无关性、`VFSBuildPipeline.SetGroupingOptions`、`VFSEditorPaths` 显式平台映射、12 组实景资产分析与强引用审计、隔离 SBP 构建与 `link.xml` 幂等同步、历史归档防覆盖、统一导出及删除版本 Fail-Closed 孤儿包清理。
-3. **PlayMode（34 条）+ 独立真机 `.exe` Player（9/9，共享 `VFSValidationCases`）**：覆盖全公开 API（含双表 `Asset+Raw`、子资产、托管实例化与自愈、多依赖加载中途防卸载、并发同步/异步状态守卫、多消费者共享进度与独立取消、`IdleUnloadDelaySeconds` 内置自动驱动、`Single`/`Additive` 场景挂起取消与 `Shutdown` 交错防卡死及自动回收）、真实本地 `HttpListener` 的 HTTP 206/200 大包流式降级、策略 X 消费者计数、暂停时长扣减速率、并发失败安全收尾、三模式回退与 `Online` 不覆写离线指针、`Online` 清理缓存保留离线 `version.txt` 版本（含 Fail-Closed 保护）、`WeakOnline` 同长度损坏包拦截修复、同步/异步坏包回退随包、不默认清旧包与显式 `ClearUnusedCacheAsync()` 清理。真机 `.exe` 额外支持 `--vfs-quit` 自动化 CLI 报告输出。
+3. **PlayMode（49 条）+ 独立真机 `.exe` Player（9/9，共享 `VFSValidationCases`）**：覆盖全公开 API（含双表 `Asset+Raw`、子资产、托管实例化与自愈、多依赖加载中途防卸载、并发同步/异步状态守卫、多消费者共享进度与独立取消、`IdleUnloadDelaySeconds` 内置自动驱动、`Single`/`Additive` 场景挂起取消及 `Shutdown` 交错句柄终态防挂起与自动回收）、真实本地 `HttpListener` 的 HTTP 206/200 大包流式降级、策略 X 消费者计数、暂停时长扣减速率、同步抛错/临时目录失败/失败回调立即重试去重（资产层与独立下载层）/暂停秒恢复/暂停态 `Shutdown` 唤醒与回调异常隔离/并发失败安全收尾、三模式回退与 `Online` 不覆写离线指针、`Online` 清理缓存保留同 `AppVersion` 离线版本及跨 `AppVersion`（含同 `ResVersion`）回收、在途下载保护与清理门闩、`WeakOnline` 只读/可写同长度损坏包拦截修复、指针原子替换失败保旧指针、`WeakOnline` 暂停回调中途 `Shutdown` 解锁、同步/异步坏包回退随包、不默认清旧包与显式 `ClearUnusedCacheAsync()` 清理。真机 `.exe` 额外支持 `--vfs-quit` 自动化 CLI 报告输出。
 
 ---
 

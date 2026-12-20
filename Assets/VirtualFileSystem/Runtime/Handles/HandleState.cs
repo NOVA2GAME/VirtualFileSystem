@@ -300,11 +300,18 @@ namespace Nova.VFS
         {
             VFSSharedAsyncGate gate = completionGate;
             completionGate = null;
-            gate?.Complete();
 
             Action callback = completedInternal;
             completedInternal = null;
-            callback?.Invoke();
+
+            try
+            {
+                callback?.Invoke();
+            }
+            finally
+            {
+                gate?.Complete();
+            }
         }
     }
 }

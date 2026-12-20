@@ -151,6 +151,7 @@ namespace Nova.VFS
         public async UniTask ClearUnusedCacheAsync()
         {
             HashSet<string> protectedFiles = resourceManager.GetProtectedPackageFileNames();
+            downloadManager?.CollectInFlightPackageFileNames(protectedFiles);
             VFSManifest activeManifest = Manifest;
             await UniTask.RunOnThreadPool(() => storage.CleanUnusedPersistentFiles(activeManifest, protectedFiles));
         }
@@ -159,7 +160,16 @@ namespace Nova.VFS
         {
             await resourceManager.UnloadUnusedAsync(unloadUnityUnusedAssets: false);
             HashSet<string> protectedFiles = resourceManager.GetProtectedPackageFileNames();
-            await UniTask.RunOnThreadPool(() => storage.ClearAllPersistentCache(protectedFiles));
+            downloadManager?.CollectInFlightPackageFileNames(protectedFiles);
+            downloadManager?.BeginCacheClearBarrier();
+            try
+            {
+                await UniTask.RunOnThreadPool(() => storage.ClearAllPersistentCache(protectedFiles));
+            }
+            finally
+            {
+                downloadManager?.EndCacheClearBarrier();
+            }
         }
 
         public VFSRuntimeSnapshot CaptureSnapshot() =>
