@@ -14,7 +14,7 @@ namespace Nova.VFS
     /// VFS 实景演示与独立真机（Windows .exe）验收启动器：
     /// - 直接复用 VFSValidationCases 的 9 项单一真相源验证用例，保证与 Editor PlayMode 回归完全同路径；
     /// - 真机模式下自动输出 Reports/&lt;timestamp&gt;/Summary.txt 与 Report.json；
-    /// - 支持命令行 --vfs-quit（跑完按通过/失败返回退出码 0/1），默认保持运行并开启 F9 游戏内 VFSRuntimeMonitor。
+    /// - 支持命令行 --vfs-quit（跑完按通过/失败返回退出码 0/1），默认保持运行并开启顶部悬浮 VFSRuntimeMonitor 标题条。
     /// </summary>
     public sealed class VFSTestBoot : MonoBehaviour
     {
@@ -87,14 +87,10 @@ namespace Nova.VFS
                 if (!VirtualFileSystem.IsInitialized)
                 {
                     ownsVfs = true;
-                    await VirtualFileSystem.InitAsync(new VFSInitOptions
-                    {
-                        PlayMode = VFSPlayMode.Standalone,
-                        EnableRuntimeMonitor = true,
-                        MonitorToggleKey = KeyCode.F9,
-                        LogLoadErrors = false
-                    }, ct);
+                    await VirtualFileSystem.InitAsync(ct: ct);
                 }
+                VirtualFileSystem.LogLoadErrors = false;
+                VFSRuntimeMonitor.SetEnabled(true);
                 ct.ThrowIfCancellationRequested();
 
                 VFSRuntimeSnapshot initSnap = VirtualFileSystem.CaptureDiagnosticsSnapshot();
@@ -154,11 +150,11 @@ namespace Nova.VFS
                 bannerPassed = report.Passed;
                 bannerFinished = true;
                 statusBanner = report.Passed
-                    ? $"VFS Validation PASS ({passedCount}/{report.Checks.Count}) | Backend: {report.Backend} | Ver: {report.ManifestVersion} | Press F9: Monitor"
-                    : $"VFS Validation FAIL ({passedCount}/{report.Checks.Count}) | Check Summary.txt / Console | Press F9: Monitor";
+                    ? $"VFS Validation PASS ({passedCount}/{report.Checks.Count}) | Backend: {report.Backend} | Ver: {report.ManifestVersion} | Click Top Bar: Monitor"
+                    : $"VFS Validation FAIL ({passedCount}/{report.Checks.Count}) | Check Summary.txt / Console | Click Top Bar: Monitor";
 
                 if (report.Passed)
-                    Debug.Log($"[VFS 测试] 全部通过 ({passedCount}/{report.Checks.Count})！按 F9 可打开游戏内 VFSRuntimeMonitor。");
+                    Debug.Log($"[VFS 测试] 全部通过 ({passedCount}/{report.Checks.Count})！点击顶部 Nova VFS Monitor 标题条可打开游戏内监控面板。");
                 else
                     Debug.LogError($"[VFS 测试] 存在失败项 ({passedCount}/{report.Checks.Count})，请查看日志或报告。");
 
@@ -262,7 +258,7 @@ namespace Nova.VFS
             Color prev = GUI.color;
             if (bannerFinished)
                 GUI.color = bannerPassed ? new Color(0.55f, 1f, 0.55f, 1f) : new Color(1f, 0.45f, 0.45f, 1f);
-            GUI.Box(new Rect(12f, 12f, Mathf.Min(Screen.width - 24f, 760f), 26f), statusBanner);
+            GUI.Box(new Rect(12f, 38f, Mathf.Min(Screen.width - 24f, 760f), 26f), statusBanner);
             GUI.color = prev;
         }
 

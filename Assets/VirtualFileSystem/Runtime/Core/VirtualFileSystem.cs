@@ -16,6 +16,7 @@ namespace Nova.VFS
         private static bool isInitializing;
         private static CancellationTokenSource initCts;
         private static bool logLoadErrors;
+        private static float idleUnloadDelaySeconds;
 
         /// <summary>
         /// Editor 层可选注入后端工厂（返回 null 时自动使用真实 RuntimeBundleBackend）。
@@ -42,6 +43,15 @@ namespace Nova.VFS
             set => logLoadErrors = value;
         }
 
+        /// <summary>
+        /// 运行期动态读取或调整 0 引用包空闲自动卸载延迟（秒）：大于 0 自动启用内置轮询驱动，&lt;= 0 关闭自动回收。
+        /// </summary>
+        public static float IdleUnloadDelaySeconds
+        {
+            get => idleUnloadDelaySeconds;
+            set => SetIdleUnloadDelay(value);
+        }
+
         private static IVFSBackend Backend =>
             activeBackend ?? throw new InvalidOperationException("请先调用 VirtualFileSystem.InitAsync 完成初始化。");
 
@@ -49,33 +59,88 @@ namespace Nova.VFS
         // 初始化与常驻着色器包
         // =====================================================================
 
-        public static UniTask InitAsync(
-            VFSPlayMode playMode,
-            IRemoteFileSource remoteFileSource = null,
+        /// <summary>
+        /// VFS 唯一公开启动入口：
+        /// - 真实后端自动从 StreamingAssets/Nova/vfs_config.xml 读取启动配置（缺失或配置非法时立即抛出明确异常）；
+        /// - Editor 模拟后端（AssetDatabase）专注零打包开发，直接初始化而不依赖随包配置文件；
+        /// - 重复调用时：若已完成初始化，打印 Warning 并安全忽略返回；若前一次初始化仍在进行中，抛出 InvalidOperationException。
+        /// </summary>
+        /// <param name="onWeakOnlineUpdateAsync">可选的 WeakOnline 启动热更进度 UI 回调（配置为 Standalone / Online 时不会触发）。</param>
+        /// <param name="ct">取消令牌。</param>
+        public static async UniTask InitAsync(
+            Func<VFSDownloadHandle, UniTask> onWeakOnlineUpdateAsync = null,
             CancellationToken ct = default)
         {
-            return InitAsync(new VFSInitOptions
+            if (activeBackend != null)
             {
-                PlayMode = playMode,
-                RemoteFileSource = remoteFileSource
-            }, ct);
+                Debug.LogWarning("[VFS] VirtualFileSystem 已完成初始化，本次重复调用 InitAsync 已安全忽略。如需重新初始化请先调用 VirtualFileSystem.Shutdown()。");
+                return;
+            }
+            if (isInitializing)
+                throw new InvalidOperationException("VirtualFileSystem 正在初始化中，禁止并发重复调用 InitAsync。");
+
+            isInitializing = true;
+            initCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            IVFSBackend pending = null;
+
+            try
+            {
+                VFSInitOptions options;
+#if UNITY_EDITOR
+                pending = EditorBackendFactory != null ? EditorBackendFactory() : null;
+#endif
+                if (pending != null)
+                {
+                    // Editor 模拟后端（AssetDatabase）不依赖随包配置文件，保证日常内容开发零阻力启动
+                    options = VFSBootConfig.CreateDefault().ToInitOptions(onWeakOnlineUpdateAsync);
+                }
+                else
+                {
+                    VFSBootConfig bootConfig = await VFSBootConfigLoader.LoadAsync(initCts.Token);
+                    options = bootConfig.ToInitOptions(onWeakOnlineUpdateAsync, VFSPaths.BootConfigFilePath);
+                    IFileStorage storage = CustomStorageFactory != null ? CustomStorageFactory() : new WindowsFileStorage();
+                    pending = new RuntimeBundleBackend(storage);
+                }
+
+                await CompleteInitializationAsync(pending, options, initCts.Token);
+            }
+            catch
+            {
+                pending?.Shutdown();
+                logLoadErrors = false;
+                idleUnloadDelaySeconds = 0f;
+                throw;
+            }
+            finally
+            {
+                initCts?.Dispose();
+                initCts = null;
+                isInitializing = false;
+            }
         }
 
-        public static async UniTask InitAsync(
+        /// <summary>
+        /// 内部初始化入口（仅供自动化测试直接注入 VFSInitOptions 与 Mock 远端文件源）。
+        /// </summary>
+        internal static async UniTask InitAsync(
             VFSInitOptions options,
             CancellationToken ct = default)
         {
+            if (activeBackend != null)
+            {
+                Debug.LogWarning("[VFS] VirtualFileSystem 已完成初始化，本次重复调用 InitAsync 已安全忽略。如需重新初始化请先调用 VirtualFileSystem.Shutdown()。");
+                return;
+            }
+            if (isInitializing)
+                throw new InvalidOperationException("VirtualFileSystem 正在初始化中，禁止并发重复调用 InitAsync。");
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
-            if (activeBackend != null || isInitializing)
-                throw new InvalidOperationException("VirtualFileSystem 已初始化或正在初始化，如需重新初始化请先调用 Shutdown()。");
             if (!Enum.IsDefined(typeof(VFSPlayMode), options.PlayMode))
                 throw new ArgumentOutOfRangeException(nameof(options.PlayMode));
             if (options.PlayMode != VFSPlayMode.Standalone && options.RemoteFileSource == null)
                 throw new ArgumentNullException(nameof(options.RemoteFileSource), "Online 和 WeakOnline 模式必须注入 IRemoteFileSource。");
 
             isInitializing = true;
-            logLoadErrors = options.LogLoadErrors;
             initCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             IVFSBackend pending = null;
 
@@ -90,13 +155,13 @@ namespace Nova.VFS
                     pending = new RuntimeBundleBackend(storage);
                 }
 
-                await pending.InitializeAsync(options, initCts.Token);
-                activeBackend = pending;
-                VFSRuntimeMonitor.Configure(options.EnableRuntimeMonitor, options.MonitorToggleKey);
+                await CompleteInitializationAsync(pending, options, initCts.Token);
             }
             catch
             {
                 pending?.Shutdown();
+                logLoadErrors = false;
+                idleUnloadDelaySeconds = 0f;
                 throw;
             }
             finally
@@ -105,6 +170,18 @@ namespace Nova.VFS
                 initCts = null;
                 isInitializing = false;
             }
+        }
+
+        private static async UniTask CompleteInitializationAsync(
+            IVFSBackend pending,
+            VFSInitOptions options,
+            CancellationToken ct)
+        {
+            logLoadErrors = options.LogLoadErrors;
+            idleUnloadDelaySeconds = Math.Max(0f, options.IdleUnloadDelaySeconds);
+            await pending.InitializeAsync(options, ct);
+            activeBackend = pending;
+            VFSRuntimeMonitor.Configure(options.EnableRuntimeMonitor);
         }
 
         /// <summary>
@@ -503,8 +580,12 @@ namespace Nova.VFS
         /// </summary>
         public static void SetIdleUnloadDelay(float delaySeconds)
         {
+            float clamped = float.IsNaN(delaySeconds) || float.IsInfinity(delaySeconds)
+                ? 0f
+                : Math.Max(0f, delaySeconds);
+            idleUnloadDelaySeconds = clamped;
             if (activeBackend is RuntimeBundleBackend runtime)
-                runtime.IdleUnloadDelaySeconds = Math.Max(0f, delaySeconds);
+                runtime.IdleUnloadDelaySeconds = clamped;
         }
 
         /// <summary>
@@ -549,6 +630,7 @@ namespace Nova.VFS
             IVFSBackend current = activeBackend;
             activeBackend = null;
             logLoadErrors = false;
+            idleUnloadDelaySeconds = 0f;
             VFSRuntimeMonitor.Shutdown();
             current?.Shutdown();
         }

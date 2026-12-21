@@ -103,24 +103,26 @@ namespace Nova.VFS.Tests.PlayMode
                 Assert.IsFalse(missingLogged.IsSucceed);
             }
 
-            // 3. 运行时监控面板默认关闭（防正式包误按 F9 弹出）
-            Assert.IsFalse(VFSRuntimeMonitor.IsEnabled, "未开启 EnableRuntimeMonitor 时默认不应激活热键监控。");
+            // 3. 运行时监控面板默认关闭（防正式包默认展示顶部悬浮条）
+            Assert.IsFalse(VFSRuntimeMonitor.IsEnabled, "未开启 EnableRuntimeMonitor 时默认不应激活监控。");
             Assert.IsFalse(VFSRuntimeMonitor.IsVisible);
             VirtualFileSystem.Shutdown();
 
-            // 4. 开启 EnableRuntimeMonitor 后允许激活与开关，Shutdown 自动销毁
+            // 4. 开启 EnableRuntimeMonitor 后允许展示顶部悬浮标题条与展开/收起，Shutdown 自动销毁
             await VirtualFileSystem.InitAsync(new VFSInitOptions
             {
                 PlayMode = VFSPlayMode.Standalone,
-                EnableRuntimeMonitor = true,
-                MonitorToggleKey = KeyCode.F9
+                EnableRuntimeMonitor = true
             });
             Assert.IsTrue(VFSRuntimeMonitor.IsEnabled);
-            Assert.IsFalse(VFSRuntimeMonitor.IsVisible, "开启监控功能后初始应隐藏（零 OnGUI 开销），按 F9 或 Show() 才展示。");
+            Assert.IsFalse(VFSRuntimeMonitor.IsVisible, "开启监控功能后初始应为顶部悬浮标题条收起态，点击标题条或 Show() 才展开大窗。");
             VFSRuntimeMonitor.Show();
             Assert.IsTrue(VFSRuntimeMonitor.IsVisible);
             VFSRuntimeMonitor.Hide();
             Assert.IsFalse(VFSRuntimeMonitor.IsVisible);
+            Assert.IsTrue(VFSRuntimeMonitor.IsEnabled);
+            VFSRuntimeMonitor.SetEnabled(false);
+            Assert.IsFalse(VFSRuntimeMonitor.IsEnabled);
         });
 
         [UnityTest]
@@ -160,7 +162,7 @@ namespace Nova.VFS.Tests.PlayMode
         [UnityTest]
         public IEnumerator MainAsset_SyncAndAsync_MultiPathZeroRedundancy_AndTrueCycle() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckMultiPathCoinAsync();
             await VFSValidationCases.CheckPrefabsChainCycleAndShadersAsync();
         });
@@ -168,42 +170,42 @@ namespace Nova.VFS.Tests.PlayMode
         [UnityTest]
         public IEnumerator SubAsset_SingleAndAll_SyncAndAsync_WithTryGet() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckSubAssetsSingleAndAllAsync();
         });
 
         [UnityTest]
         public IEnumerator PrefabInstantiate_SyncAsyncCancel_AndActiveCloneSelfHealing() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckManagedInstantiateAndCloneSelfHealAsync("TestVFS/Hero");
         });
 
         [UnityTest]
         public IEnumerator RawFile_UnifiedHandle_FilePath_Stream_AndOptInMemoryCache() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckRawFilesAsync();
         });
 
         [UnityTest]
         public IEnumerator Scene_SyncAdditive_AsyncAllowSceneActivation_Cancel_AndAutoReleaseOnUnload() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckScenesAllowActivationAndAutoReleaseAsync();
         });
 
         [UnityTest]
         public IEnumerator ConcurrentAsyncLoad_SharedTask_AndSingleConsumerCancelIsolation() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckConcurrentAsyncLoadAndCancelIsolationAsync("TestVFS/Boss");
         });
 
         [UnityTest]
         public IEnumerator SyncTakeover_OfInFlightLocalAsyncLoad_SucceedsWithoutDuplicateBundleError() => UniTask.ToCoroutine(async () =>
         {
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             await VFSValidationCases.CheckSyncTakeoverOfInFlightAsyncLoadAsync("TestVFS/Hero");
         });
 
@@ -229,7 +231,7 @@ namespace Nova.VFS.Tests.PlayMode
             });
 
             VirtualFileSystem.CustomStorageFactory = () => intercepted;
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             // 先解析 Boss 与其依赖 Weapon 的包名（先加载一次再彻底卸载，使缓存干净）
             string weaponPkgName;
@@ -295,7 +297,7 @@ namespace Nova.VFS.Tests.PlayMode
             });
 
             VirtualFileSystem.CustomStorageFactory = () => intercepted;
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             using (AssetHandle<GameObject> probe = VirtualFileSystem.LoadAsset<GameObject>("TestVFS/Hero"))
             {
@@ -342,7 +344,7 @@ namespace Nova.VFS.Tests.PlayMode
         {
             // P1-6 回归：Single 场景 allowSceneActivation=false 挂起至 0.9 后调用 Cancel()，
             // 必须放行激活防止卡死 Unity 异步场景队列，后续异步场景加载仍可正常完成，且切走后 SceneBundle 正常回收无泄漏。
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             try
             {
@@ -446,7 +448,7 @@ namespace Nova.VFS.Tests.PlayMode
             Assert.IsNotNull(VirtualFileSystem.EditorSimulationBackendFactory, "Editor 模拟后端工厂未注册。");
             VirtualFileSystem.EditorBackendFactory = VirtualFileSystem.EditorSimulationBackendFactory;
 
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("EditorAssetDatabase", VirtualFileSystem.CaptureDiagnosticsSnapshot().BackendName);
 
             VFSValidationCases.CheckQueriesAndPrefix();
@@ -541,7 +543,7 @@ namespace Nova.VFS.Tests.PlayMode
             });
 
             VirtualFileSystem.CustomStorageFactory = () => intercepted;
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             using (AssetHandle<GameObject> probeBoss = VirtualFileSystem.LoadAsset<GameObject>("TestVFS/Boss"))
             {
@@ -609,7 +611,7 @@ namespace Nova.VFS.Tests.PlayMode
             });
 
             VirtualFileSystem.CustomStorageFactory = () => intercepted;
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             using (AssetHandle<GameObject> probe = VirtualFileSystem.LoadAsset<GameObject>("TestVFS/Hero"))
             {
@@ -656,7 +658,7 @@ namespace Nova.VFS.Tests.PlayMode
         {
             // v1.1.1 回归：Additive 场景在 allowSceneActivation=false 挂起至 0.9 期间调用 VirtualFileSystem.Shutdown()，
             // 必须放行挂起操作避免阻塞 Unity 异步场景队列，不抛异常，且重新 InitAsync 后可正常加载与卸载场景无泄漏。
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             try
             {
@@ -686,7 +688,7 @@ namespace Nova.VFS.Tests.PlayMode
                     await SceneManager.UnloadSceneAsync(leftover);
 
                 // 重新初始化 VFS 并再次完整加载/卸载同一场景，验证引擎队列与包仓库均恢复干净
-                await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
                 AsyncSceneHandle reload = VirtualFileSystem.LoadSceneAsync(
                     "TestVFS/VFS_LevelB",
                     mode: LoadSceneMode.Additive,
@@ -728,7 +730,7 @@ namespace Nova.VFS.Tests.PlayMode
             });
 
             VirtualFileSystem.CustomStorageFactory = () => intercepted;
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             AsyncSceneHandle sceneHandle = VirtualFileSystem.LoadSceneAsync("TestVFS/VFS_LevelB", LoadSceneMode.Additive);
             float deadline = Time.realtimeSinceStartup + 5f;

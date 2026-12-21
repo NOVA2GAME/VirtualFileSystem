@@ -6,43 +6,55 @@ using UnityEngine;
 namespace Nova.VFS
 {
     /// <summary>
-    /// VFS 游戏内运行时监控面板（纯 Runtime IMGUI，零 UGUI/Prefab/资源依赖，真机与 Editor GameView 表现完全一致）。
-    /// - 默认通过 VFSInitOptions.EnableRuntimeMonitor 控制是否启用快捷键（默认 false 防止正式包误触发）；
-    /// - 隐藏时禁用渲染组件（零 OnGUI 开销、零 GC）；
-    /// - 支持默认 F9 快捷键或代码调用 VFSRuntimeMonitor.Show() / Hide() / Toggle()。
+    /// VFS 游戏内运行时监控面板（纯 Runtime IMGUI，零 UGUI/Prefab/资源依赖，不依赖旧 Input 快捷键系统）：
+    /// - 默认关闭（IsEnabled == false），关闭时不挂载组件、零 OnGUI 开销、零 GC；
+    /// - 启用后（VFSRuntimeMonitor.SetEnabled(true) 或配置 EnableRuntimeMonitor = true）在屏幕顶部显示可点击悬浮标题条，点击直接展开完整监控窗口；
+    /// - 点击窗口右上角 X 或调用 Hide() 折叠回顶部标题条；调用 SetEnabled(false) 彻底关闭。
     /// </summary>
     public sealed class VFSRuntimeMonitor : MonoBehaviour
     {
         private static VFSRuntimeMonitor instance;
         private static VFSRuntimeMonitorOverlay overlay;
-        private static bool hotkeyEnabled;
-        private static KeyCode toggleKey = KeyCode.F9;
+        private static bool isEnabled;
+        private static bool isExpanded;
 
-        public static bool IsEnabled => hotkeyEnabled || (overlay != null && overlay.enabled);
-        public static bool IsVisible => overlay != null && overlay.enabled;
-        public static KeyCode ToggleKey => toggleKey;
+        /// <summary>是否已启用监控（true 时顶部显示悬浮标题条或展开窗口）。</summary>
+        public static bool IsEnabled => isEnabled;
 
-        internal static void Configure(bool enableMonitor, KeyCode key)
+        /// <summary>完整监控窗口当前是否处于展开显示状态。</summary>
+        public static bool IsExpanded => isEnabled && isExpanded;
+
+        /// <summary>完整监控窗口当前是否可见（等价于 IsExpanded）。</summary>
+        public static bool IsVisible => IsExpanded;
+
+        internal static void Configure(bool enableMonitor)
         {
-            hotkeyEnabled = enableMonitor;
-            toggleKey = key;
+            SetEnabled(enableMonitor);
+        }
 
-            if (!enableMonitor)
+        /// <summary>
+        /// 运行期动态开启或关闭监控悬浮条/面板。
+        /// 开启后默认以顶部悬浮标题条形态显示，点击标题条即可展开完整监控窗口；关闭后彻底移除 UI。
+        /// </summary>
+        public static void SetEnabled(bool enabled)
+        {
+            if (!enabled)
             {
                 Shutdown();
                 return;
             }
 
-            EnsureInstance();
+            isEnabled = true;
+            if (Application.isPlaying)
+                EnsureInstance();
         }
 
-        public static void SetToggleKey(KeyCode key)
-        {
-            toggleKey = key;
-        }
-
+        /// <summary>启用并立即展开完整监控窗口。</summary>
         public static void Show()
         {
+            isEnabled = true;
+            isExpanded = true;
+
             if (!Application.isPlaying)
                 return;
 
@@ -54,23 +66,25 @@ namespace Nova.VFS
             }
         }
 
+        /// <summary>收起完整监控窗口回到顶部悬浮标题条（如需连标题条一并关闭请调用 SetEnabled(false)）。</summary>
         public static void Hide()
         {
-            if (overlay != null)
-                overlay.enabled = false;
+            isExpanded = false;
         }
 
+        /// <summary>切换监控窗口的展开/收起状态（若尚未启用则启用并展开）。</summary>
         public static void Toggle()
         {
-            if (IsVisible)
-                Hide();
-            else
+            if (!isEnabled || !isExpanded)
                 Show();
+            else
+                Hide();
         }
 
         internal static void Shutdown()
         {
-            hotkeyEnabled = false;
+            isEnabled = false;
+            isExpanded = false;
             if (instance != null)
             {
                 GameObject go = instance.gameObject;
@@ -92,16 +106,7 @@ namespace Nova.VFS
             DontDestroyOnLoad(go);
             instance = go.AddComponent<VFSRuntimeMonitor>();
             overlay = go.AddComponent<VFSRuntimeMonitorOverlay>();
-            overlay.enabled = false; // 隐藏态彻底关闭 OnGUI 回调，零开销
-        }
-
-        private void Update()
-        {
-            if (!hotkeyEnabled || toggleKey == KeyCode.None)
-                return;
-
-            if (Input.GetKeyDown(toggleKey))
-                Toggle();
+            overlay.enabled = true;
         }
 
         private void OnDestroy()
@@ -134,6 +139,7 @@ namespace Nova.VFS
         private GUIStyle boldLabelStyle;
         private GUIStyle miniLabelStyle;
         private GUIStyle rowStyle;
+        private GUIStyle topBarButtonStyle;
 
         public void MarkDirty()
         {
@@ -143,13 +149,30 @@ namespace Nova.VFS
 
         private void OnGUI()
         {
+            if (!VFSRuntimeMonitor.IsEnabled)
+                return;
+
             EnsureStyles();
+
+            if (!VFSRuntimeMonitor.IsExpanded)
+            {
+                DrawCollapsedTopBar();
+                return;
+            }
+
             RefreshDataIfNeeded();
-
             ClampRectToScreen(ref windowRect, 480f, 320f);
+            windowRect = GUI.Window(WindowId, windowRect, DrawFullWindow, "Nova VFS Runtime Monitor");
+        }
 
-            string keyHint = VFSRuntimeMonitor.ToggleKey != KeyCode.None ? $" [{VFSRuntimeMonitor.ToggleKey}]" : string.Empty;
-            windowRect = GUI.Window(WindowId, windowRect, DrawFullWindow, $"Nova VFS Runtime Monitor{keyHint}");
+        private void DrawCollapsedTopBar()
+        {
+            const float barWidth = 168f;
+            const float barHeight = 24f;
+            float x = Mathf.Max(4f, (Screen.width - barWidth) * 0.5f);
+            var barRect = new Rect(x, 6f, barWidth, barHeight);
+            if (GUI.Button(barRect, "Nova VFS Monitor", topBarButtonStyle))
+                VFSRuntimeMonitor.Show();
         }
 
         private void DrawFullWindow(int id)
@@ -391,6 +414,12 @@ namespace Nova.VFS
             headerStyle = new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold, fontSize = 12, wordWrap = true };
             boldLabelStyle = new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold, fontSize = 11 };
             miniLabelStyle = new GUIStyle(GUI.skin.label) { fontSize = 11 };
+            topBarButtonStyle = new GUIStyle(GUI.skin.button)
+            {
+                fontStyle = FontStyle.Bold,
+                fontSize = 11,
+                alignment = TextAnchor.MiddleCenter
+            };
         }
 
         private static void ClampRectToScreen(ref Rect rect, float minW, float minH)

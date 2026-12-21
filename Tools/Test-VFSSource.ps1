@@ -86,12 +86,19 @@ using Nova.VFS;
 
 public static class ValidV2Usage
 {
-    public static async UniTask Run(IRemoteFileSource remote, VFSAssetReference<GameObject> prefabRef, VFSSceneReference sceneRef, VFSRawReference rawRef)
+    public static async UniTask Run(VFSAssetReference<GameObject> prefabRef, VFSSceneReference sceneRef, VFSRawReference rawRef)
     {
-        await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone, LogLoadErrors = false, AutoLoadResidentShaders = false });
+        await VirtualFileSystem.InitAsync();
+        await VirtualFileSystem.InitAsync(async dl => { dl.Start(); await dl; }, CancellationToken.None);
+        VirtualFileSystem.LogLoadErrors = true;
+        VirtualFileSystem.IdleUnloadDelaySeconds = 10f;
+        VirtualFileSystem.SetIdleUnloadDelay(0f);
+        VFSRuntimeMonitor.SetEnabled(true);
+        VFSRuntimeMonitor.Show();
+        VFSRuntimeMonitor.Hide();
+        VFSRuntimeMonitor.Toggle();
+        VFSRuntimeMonitor.SetEnabled(false);
         await VirtualFileSystem.PreloadResidentShadersAsync(warmUpVariants: true);
-        await VirtualFileSystem.InitAsync(VFSPlayMode.Online, remote, CancellationToken.None);
-        await VirtualFileSystem.InitAsync(VFSPlayMode.WeakOnline, remote);
 
         bool ready = VirtualFileSystem.IsLocallyReady("UI/Main");
         var paths = VirtualFileSystem.GetAssetPaths("UI", recursive: true);
@@ -170,7 +177,10 @@ public static class ValidV2Usage
         'await VirtualFileSystem.LoadSubAsset<Sprite>("UI/Sheet", "Icon_0");',
         'await VirtualFileSystem.LoadAllSubAssets<Sprite>("UI/Sheet");',
         'await VirtualFileSystem.LoadRawFile("Data/Cfg");',
-        'await VirtualFileSystem.LoadScene("Scenes/Main");'
+        'await VirtualFileSystem.LoadScene("Scenes/Main");',
+        'await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);',
+        'var _ = new VFSInitOptions();',
+        'VFSRuntimeMonitor.SetToggleKey(KeyCode.F9);'
     )
     $idx = 0
     foreach ($stmt in $rejectStatements) {

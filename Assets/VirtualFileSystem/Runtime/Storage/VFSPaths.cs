@@ -49,11 +49,25 @@ namespace Nova.VFS
         public const string VersionFileName = "version.txt";
         public const string RemoteVersionFileName = VersionFileName;
         public const string VerifiedCacheFileName = "verified_packages.txt";
+        public const string BootConfigFileName = "vfs_config.xml";
 
         // 仅用于自动化测试隔离路径与应用版本，业务层不直接修改。
         internal static string TestBuildInRootOverride { get; set; }
         internal static string TestPersistentRootOverride { get; set; }
         internal static string TestAppVersionOverride { get; set; }
+        internal static string TestBootConfigPathOverride { get; set; }
+
+        // ==================== 启动配置文件（StreamingAssets/Nova/vfs_config.xml，与平台随包目录平级隔离） ====================
+        public static string BootConfigFilePath
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(TestBootConfigPathOverride))
+                    return TestBootConfigPathOverride;
+
+                return Path.Combine(Application.streamingAssetsPath, RootFolderName, BootConfigFileName);
+            }
+        }
 
         // ==================== 随包目录（StreamingAssets/Nova/Windows） ====================
         public static string BuildInRootDirectory

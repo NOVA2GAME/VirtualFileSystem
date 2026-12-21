@@ -10,7 +10,7 @@ namespace Nova.VFS.Editor
     /// <summary>
     /// 独立 Windows 真机验证 Player 一键构建器：
     /// 自动执行 SBP 打包 -> 同步随包资源到 StreamingAssets -> 打出 Builds/VFSValidation/VFSValidation.exe，
-    /// 脱离 Unity Editor 环境完整验证真实脚本保留、自定义 Shader、离线覆盖与 F9 游戏内 VFSRuntimeMonitor。
+    /// 脱离 Unity Editor 环境完整验证真实脚本保留、自定义 Shader、离线覆盖与游戏内 VFSRuntimeMonitor。
     /// </summary>
     public static class VFSPlayerValidationBuild
     {
@@ -55,7 +55,11 @@ namespace Nova.VFS.Editor
                 }
             }
 
-            // 2. 临时设置窗口化运行参数并构建独立 Windows .exe，结束后完整还原 PlayerSettings
+            // 2. 确保 StreamingAssets/Nova/vfs_config.xml 存在（若尚未创建则临时生成默认 Standalone 配置，构建完成后还原）
+            string bootConfigPath = VFSPaths.BootConfigFilePath;
+            bool createdTempBootConfig = VFSBootConfigEditorUtility.EnsureDefaultBootConfigExists();
+
+            // 3. 临时设置窗口化运行参数并构建独立 Windows .exe，结束后完整还原 PlayerSettings
             string outputDir = Path.Combine(VFSEditorPaths.ProjectRootPath, "Builds", "VFSValidation");
             Directory.CreateDirectory(outputDir);
             string exePath = Path.Combine(outputDir, "VFSValidation.exe");
@@ -89,7 +93,7 @@ namespace Nova.VFS.Editor
                 File.WriteAllText(
                     Path.Combine(outputDir, "运行说明.txt"),
                     "1. 双击 VFSValidation.exe 运行：自动执行全部真机公开 API 验收项，完成后保持窗口打开。\n" +
-                    "2. 按 F9 可随时打开/关闭游戏内 VFSRuntimeMonitor 悬浮监控面板，查看真实 AB 包、引用计数与持久化缓存占用。\n" +
+                    "2. 点击窗口顶部悬浮的 Nova VFS Monitor 标题条可随时展开/收起游戏内监控面板，查看真实 AB 包、引用计数与持久化缓存占用。\n" +
                     "3. 自动化 CLI 验收：运行 `VFSValidation.exe --vfs-quit`，跑完后自动写出 Reports/<时间戳>/Summary.txt 与 Report.json 并返回退出码 0（通过）或 1（失败）。\n" +
                     "4. 离线更新实测：将导出的离线补丁包复制到 VFSValidation.exe 同级 AssetFiles/ 目录后重启即可验证离线覆盖。\n",
                     new UTF8Encoding(true));
@@ -102,6 +106,21 @@ namespace Nova.VFS.Editor
                 PlayerSettings.runInBackground = prevRunInBackground;
                 PlayerSettings.resizableWindow = prevResizable;
                 PlayerSettings.fullScreenMode = prevFullscreen;
+
+                if (createdTempBootConfig)
+                {
+                    try
+                    {
+                        if (File.Exists(bootConfigPath))
+                            File.Delete(bootConfigPath);
+                        if (File.Exists(bootConfigPath + ".meta"))
+                            File.Delete(bootConfigPath + ".meta");
+                        AssetDatabase.Refresh();
+                    }
+                    catch
+                    {
+                    }
+                }
             }
         }
     }

@@ -88,7 +88,7 @@ namespace Nova.VFS.Tests.PlayMode
             WriteManifestFiles(persistentDir, v2Manifest);
             WritePackageFile(persistentDir, v2Manifest.Packages[0], v2A);
 
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("1.1.0", VirtualFileSystem.CurrentManifestVersion);
             Assert.IsFalse(VirtualFileSystem.IsFallbackOffline);
             using (RawAssetHandle hA = VirtualFileSystem.LoadRawFile("Data/A"))
@@ -110,7 +110,7 @@ namespace Nova.VFS.Tests.PlayMode
             });
             WriteManifestFiles(persistentDir, v3Manifest);
 
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("1.0.0", VirtualFileSystem.CurrentManifestVersion, "缺包离线补丁必须安全回退随包版本。");
 
             string existingPatchPkgA = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, v2Manifest.Packages[0].FileName);
@@ -496,7 +496,7 @@ namespace Nova.VFS.Tests.PlayMode
             Directory.CreateDirectory(obsoleteManifestDir);
             File.WriteAllBytes(Path.Combine(obsoleteManifestDir, VFSPaths.ManifestBinaryFileName), new byte[128]);
 
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
 
             ulong sizeBefore = VirtualFileSystem.GetPersistentCacheSizeBytes();
             Assert.GreaterOrEqual(sizeBefore, (ulong)rawBytes.Length + 4096UL);
@@ -537,7 +537,7 @@ namespace Nova.VFS.Tests.PlayMode
 
             // 1. 持久化目录放入不兼容底座 2.0.0 的清单 -> 必须拦截并安全回退随包 res_5，且不删除持久化文件
             WriteLocalPackageSet(persistentDir, "res_9", new[] { ("pkg_a", "Data/A", "guid_a", higherAppBytes) }, appVersion: "2.0.0", timestampUtc: 1766300000L);
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("res_5", VirtualFileSystem.CurrentManifestVersion, "不匹配底座的持久化清单必须被拦截并回退随包。");
             using (RawAssetHandle h1 = VirtualFileSystem.LoadRawFile("Data/A"))
                 CollectionAssert.AreEqual(buildInBytes, h1.ReadAllBytes());
@@ -551,7 +551,7 @@ namespace Nova.VFS.Tests.PlayMode
 
             // 指向 res_2（立刻回退）
             File.WriteAllText(VFSPaths.PersistentVersionFilePath, "res_2", new UTF8Encoding(false));
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("res_2", VirtualFileSystem.CurrentManifestVersion, "同底座下修改 version.txt 应支持立刻回退旧版。");
             using (RawAssetHandle h2 = VirtualFileSystem.LoadRawFile("Data/A"))
                 CollectionAssert.AreEqual(olderRollbackBytes, h2.ReadAllBytes());
@@ -559,7 +559,7 @@ namespace Nova.VFS.Tests.PlayMode
 
             // 指向 res_6（立刻前进）
             File.WriteAllText(VFSPaths.PersistentVersionFilePath, "res_6", new UTF8Encoding(false));
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("res_6", VirtualFileSystem.CurrentManifestVersion, "同底座下修改 version.txt 应支持立刻前进新版。");
             using (RawAssetHandle h3 = VirtualFileSystem.LoadRawFile("Data/A"))
                 CollectionAssert.AreEqual(forwardBytes, h3.ReadAllBytes());
@@ -717,7 +717,7 @@ namespace Nova.VFS.Tests.PlayMode
             Directory.CreateDirectory(Path.GetDirectoryName(persistentPkgA));
             File.WriteAllBytes(persistentPkgA, new byte[goodData.Length]); // 同长度全零损坏
 
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             using (RawAssetHandle h = VirtualFileSystem.LoadRawFile("Data/A"))
             {
                 Assert.IsTrue(h.IsSucceed, $"同步加载持久化坏包应自动回退随包副本: {h.Error}");
@@ -954,7 +954,7 @@ namespace Nova.VFS.Tests.PlayMode
             string oldAppPkgPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, oldAppManifest.Packages[0].FileName);
 
             VFSPaths.TestAppVersionOverride = "2.0.0";
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("v2", VirtualFileSystem.CurrentManifestVersion);
 
             await VirtualFileSystem.ClearUnusedCacheAsync();
@@ -1364,7 +1364,7 @@ namespace Nova.VFS.Tests.PlayMode
             string oldPkgPath = Path.Combine(persistentDir, VFSPaths.PackagesFolderName, oldManifest.Packages[0].FileName);
 
             VFSPaths.TestAppVersionOverride = "2.0.0";
-            await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
             Assert.AreEqual("1.0.0", VirtualFileSystem.CurrentManifestVersion);
 
             await VirtualFileSystem.ClearUnusedCacheAsync();
@@ -1498,7 +1498,7 @@ namespace Nova.VFS.Tests.PlayMode
                     "取消初始化时不得推进 version.txt。");
 
                 // 验证 isInitializing 已复位，可正常重新初始化
-                await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
                 Assert.AreEqual("v1", VirtualFileSystem.CurrentManifestVersion);
             }
         });
@@ -1549,7 +1549,7 @@ namespace Nova.VFS.Tests.PlayMode
                 Assert.AreEqual(reqBeforeUnstarted, server.TotalRequests, "Shutdown 后旧句柄不得再发起网络请求。");
 
                 // 确认可正常重新初始化
-                await VirtualFileSystem.InitAsync(VFSPlayMode.Standalone);
+                await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
                 Assert.AreEqual("1.0.0", VirtualFileSystem.CurrentManifestVersion);
             }
         });
