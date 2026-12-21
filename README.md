@@ -130,26 +130,44 @@ https://github.com/Cysharp/UniTask.git?path=src/UniTask/Assets/Plugins/UniTask
 
 1. 打开 `Window > Package Manager`。
 2. 点击左上角 `+` → `Add package from git URL...`。
-3. 输入仓库地址并附带插件子目录路径：
+3. 输入仓库地址并附带插件子目录路径（GitHub 主仓库与 Gitee 国内镜像二选一）：
 
 ```text
+# GitHub
 https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
+
+# Gitee 镜像（国内网络推荐）
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```
 
 如需锁定特定版本标签、分支或提交，在末尾追加 `#<tag-or-branch>`：
 
 ```text
+# GitHub
 https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0
+
+# Gitee 镜像
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
 
-在目标 Unity 工程的 `Packages/manifest.json` 的 `dependencies` 中添加：
+在目标 Unity 工程的 `Packages/manifest.json` 的 `dependencies` 中添加（GitHub 与 Gitee 镜像任选其一）：
 
 ```json
 {
   "dependencies": {
     "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0"
+  }
+}
+```
+
+或使用 Gitee 镜像：
+
+```json
+{
+  "dependencies": {
+    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0"
   }
 }
 ```
