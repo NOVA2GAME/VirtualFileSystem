@@ -76,7 +76,6 @@ namespace Nova.VFS.Editor
                 }
             }
 
-            EnsureDefaultDisk(root);
             SyncWithAssetDatabase(root);
             root.SortChildrenRecursive();
             root.ValidateTreeConflicts();
@@ -90,7 +89,6 @@ namespace Nova.VFS.Editor
         {
             root = root ?? Root;
             cachedRoot = root;
-            EnsureDefaultDisk(root);
             string dir = VFSEditorPaths.ConfigDirectoryFullPath;
             Directory.CreateDirectory(dir);
 
@@ -143,7 +141,6 @@ namespace Nova.VFS.Editor
         public static bool SyncWithAssetDatabase(VFSTreeNode root = null)
         {
             root = root ?? Root;
-            EnsureDefaultDisk(root);
             bool changed = false;
             SyncNodeRecursive(root, ref changed);
             root.SortChildrenRecursive();
@@ -152,18 +149,75 @@ namespace Nova.VFS.Editor
             return changed;
         }
 
-        public static VFSTreeNode GetOrCreateDefaultDisk(VFSTreeNode root = null)
+        /// <summary>
+        /// 获取当前全部虚拟磁盘节点（按当前目录树排序）。
+        /// </summary>
+        public static List<VFSTreeNode> GetDisks(VFSTreeNode root = null)
         {
             root = root ?? Root;
-            return EnsureDefaultDisk(root);
+            var disks = new List<VFSTreeNode>(root.Children.Count);
+            for (int i = 0; i < root.Children.Count; i++)
+            {
+                if (root.Children[i].NodeType == VFSNodeType.Disk)
+                    disks.Add(root.Children[i]);
+            }
+            return disks;
         }
 
         /// <summary>
-        /// 快捷将资产添加到内置 Default 虚拟磁盘根目录（严格保留真实资产名，如存在同级重名则由冲突校验标红提示）。
-        /// 当 requestedRawMode 非 null 时，自动按需设置或升级 RawMode（例如已有 Asset 升级为 AssetAndRaw）。
+        /// 判断在目标磁盘下以指定模式添加某资产时，是否会命中子树内已有 GUID 节点并触发 AssetAndRaw 升级。
         /// </summary>
-        public static bool AddAssetToDefaultDisk(string unityAssetPath, VFSRawMode? requestedRawMode = null)
+        public static bool WillUpgradeExistingAssetInDisk(VFSTreeNode targetDisk, string guid, VFSRawMode? requestedRawMode)
         {
+            if (targetDisk == null || targetDisk.NodeType != VFSNodeType.Disk || string.IsNullOrWhiteSpace(guid))
+                return false;
+
+            var matched = new List<VFSTreeNode>();
+            CollectNodesByGuidRecursive(targetDisk, guid.Trim(), matched);
+            if (matched.Count == 0)
+                return false;
+
+            bool wantsRaw = requestedRawMode.HasValue && requestedRawMode.Value != VFSRawMode.Asset;
+            for (int i = 0; i < matched.Count; i++)
+            {
+                VFSTreeNode node = matched[i];
+                if (wantsRaw)
+                {
+                    if (node.ExportsRawFile)
+                        return false;
+                }
+                else
+                {
+                    if (node.ExportsUnityAsset || node.NodeType == VFSNodeType.Scene)
+                        return false;
+                }
+            }
+
+            for (int i = 0; i < matched.Count; i++)
+            {
+                VFSTreeNode node = matched[i];
+                if (node.NodeType != VFSNodeType.Asset)
+                    continue;
+
+                if (wantsRaw && node.RawMode == VFSRawMode.Asset)
+                    return true;
+                if (!wantsRaw && node.RawMode == VFSRawMode.RawOnly)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 将资产添加到指定虚拟磁盘：
+        /// - 若该磁盘子树中已存在同 GUID 节点（含子目录与 ReferenceFolder 子节点），按需直接升级其 RawMode 为 AssetAndRaw（避免同盘重复挂载）；
+        /// - 否则在目标磁盘根目录新增节点（严格保留真实资产名，如存在同级重名则由冲突校验标红提示）。
+        /// </summary>
+        public static bool AddAssetToDisk(string diskName, string unityAssetPath, VFSRawMode? requestedRawMode = null)
+        {
+            if (string.IsNullOrWhiteSpace(diskName))
+                return false;
+
             unityAssetPath = VFSUtility.NormalizeUnityPath(unityAssetPath);
             if (string.IsNullOrEmpty(unityAssetPath) || !unityAssetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
                 return false;
@@ -173,29 +227,36 @@ namespace Nova.VFS.Editor
                 return false;
 
             VFSTreeNode root = Root;
-            VFSTreeNode defaultDisk = EnsureDefaultDisk(root);
+            VFSTreeNode targetDisk = FindDiskByName(root, diskName.Trim());
+            if (targetDisk == null)
+                return false;
 
-            for (int i = 0; i < defaultDisk.Children.Count; i++)
+            var existingNodes = new List<VFSTreeNode>();
+            CollectNodesByGuidRecursive(targetDisk, guid, existingNodes);
+            if (existingNodes.Count > 0)
             {
-                VFSTreeNode existing = defaultDisk.Children[i];
-                if (!string.Equals(existing.Guid, guid, StringComparison.OrdinalIgnoreCase))
-                    continue;
+                bool wantsRaw = requestedRawMode.HasValue && requestedRawMode.Value != VFSRawMode.Asset;
+                for (int i = 0; i < existingNodes.Count; i++)
+                {
+                    if (wantsRaw && existingNodes[i].ExportsRawFile)
+                        return true;
+                    if (!wantsRaw && (existingNodes[i].ExportsUnityAsset || existingNodes[i].NodeType == VFSNodeType.Scene))
+                        return true;
+                }
 
                 bool upgraded = false;
-                if (existing.NodeType == VFSNodeType.Asset)
+                for (int i = 0; i < existingNodes.Count; i++)
                 {
-                    if (requestedRawMode.HasValue && requestedRawMode.Value != VFSRawMode.Asset)
+                    VFSTreeNode existing = existingNodes[i];
+                    if (existing.NodeType != VFSNodeType.Asset)
+                        continue;
+
+                    if (wantsRaw && existing.RawMode == VFSRawMode.Asset)
                     {
-                        VFSRawMode next = existing.RawMode == VFSRawMode.Asset
-                            ? VFSRawMode.AssetAndRaw
-                            : existing.RawMode;
-                        if (existing.RawMode != next)
-                        {
-                            existing.RawMode = next;
-                            upgraded = true;
-                        }
+                        existing.RawMode = VFSRawMode.AssetAndRaw;
+                        upgraded = true;
                     }
-                    else if (!requestedRawMode.HasValue && existing.RawMode == VFSRawMode.RawOnly)
+                    else if (!wantsRaw && existing.RawMode == VFSRawMode.RawOnly)
                     {
                         existing.RawMode = VFSRawMode.AssetAndRaw;
                         upgraded = true;
@@ -217,12 +278,41 @@ namespace Nova.VFS.Editor
             if (created.NodeType == VFSNodeType.Asset && requestedRawMode.HasValue)
                 created.RawMode = requestedRawMode.Value;
 
-            defaultDisk.AddChild(created);
+            targetDisk.AddChild(created);
             root.SortChildrenRecursive();
             root.ValidateTreeConflicts();
             SaveAll(root);
             NotifyEditorsChanged(notifyBrowsers: true);
             return true;
+        }
+
+        private static VFSTreeNode FindDiskByName(VFSTreeNode root, string diskName)
+        {
+            if (root == null || string.IsNullOrEmpty(diskName))
+                return null;
+
+            for (int i = 0; i < root.Children.Count; i++)
+            {
+                VFSTreeNode child = root.Children[i];
+                if (child.NodeType == VFSNodeType.Disk &&
+                    string.Equals(child.Name, diskName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return child;
+                }
+            }
+            return null;
+        }
+
+        private static void CollectNodesByGuidRecursive(VFSTreeNode node, string guid, List<VFSTreeNode> output)
+        {
+            if (node == null)
+                return;
+
+            if (node.IsLeafAsset && string.Equals(node.Guid, guid, StringComparison.OrdinalIgnoreCase))
+                output.Add(node);
+
+            for (int i = 0; i < node.Children.Count; i++)
+                CollectNodesByGuidRecursive(node.Children[i], guid, output);
         }
 
         internal static void NotifyEditorsChanged(bool notifyBrowsers)
@@ -582,19 +672,6 @@ namespace Nova.VFS.Editor
             return count;
         }
 
-        private static VFSTreeNode EnsureDefaultDisk(VFSTreeNode root)
-        {
-            for (int i = 0; i < root.Children.Count; i++)
-            {
-                if (root.Children[i].IsBuiltInDefaultDisk)
-                    return root.Children[i];
-            }
-
-            var defaultDisk = new VFSTreeNode(AllocateId(), VFSNodeType.Disk, VFSEditorPaths.DefaultDiskName);
-            root.AddChild(defaultDisk);
-            return defaultDisk;
-        }
-
         /// <summary>
         /// 快速判断一批发生变动的 Unity 资产路径是否与当前已加载的 VFS 虚拟磁盘树有关（命中已追踪路径/GUID 或任意 ReferenceFolder 前缀/祖先目录）。
         /// 供 VFSAssetSyncPostprocessor 过滤大工程中的无关资源变更，避免全量重扫。
@@ -688,7 +765,7 @@ namespace Nova.VFS.Editor
             return DeserializeDiskFromFlatXml(xml, Path.GetFileNameWithoutExtension(fullPath));
         }
 
-        public static VFSTreeNode DeserializeDiskFromFlatXml(string xmlText, string fallbackDiskName = "DefaultDisk")
+        public static VFSTreeNode DeserializeDiskFromFlatXml(string xmlText, string fallbackDiskName = "UnnamedDisk")
         {
             if (string.IsNullOrWhiteSpace(xmlText))
                 return null;
@@ -900,7 +977,7 @@ namespace Nova.VFS.Editor
         private static string SanitizeFileName(string name)
         {
             if (string.IsNullOrWhiteSpace(name))
-                return "DefaultDisk";
+                return "UnnamedDisk";
 
             char[] invalid = Path.GetInvalidFileNameChars();
             var sb = new StringBuilder(name.Trim());

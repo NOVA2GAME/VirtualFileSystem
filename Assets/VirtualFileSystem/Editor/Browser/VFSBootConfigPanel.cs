@@ -182,7 +182,7 @@ namespace Nova.VFS.Editor
                 case VFSPlayMode.Standalone:
                     modeTip =
                         "Standalone（纯离线）：不发起任何网络请求，优先使用持久化目录完整清单（AssetFiles/version.txt），缺失或不完整时安全回退随包目录。\n" +
-                        "提示：Windows 交付包如需应急拉取线上补丁，可在现场将 vfs_config.xml 中的 PlayMode 临时改为 WeakOnline 并填入远端地址，拉完再改回 Standalone。";
+                        "提示：Windows 交付包可提前在下方预填远端配置作为备用参数；现场如需应急拉取线上补丁，只需将 vfs_config.xml 中的 PlayMode 临时改为 WeakOnline，拉完再改回 Standalone。";
                     tipType = MessageType.Info;
                     break;
                 case VFSPlayMode.WeakOnline:
@@ -212,62 +212,79 @@ namespace Nova.VFS.Editor
 
             if (!isRemoteMode)
             {
-                EditorGUILayout.LabelField("当前为 Standalone 纯离线模式，远端地址与并发下载项已折叠（切换至 WeakOnline / Online 后可配置）。", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField(
+                    "当前为 Standalone 纯离线模式：以下配置仍可预填并随配置文件保存（运行期不会使用），便于后续直接切换 PlayMode 启用远端更新。",
+                    EditorStyles.miniLabel);
             }
 
-            using (new EditorGUI.DisabledScope(!isRemoteMode))
+            EditorGUI.BeginChangeCheck();
+            string nextUrl = EditorGUILayout.TextField(
+                new GUIContent("远端根地址 (RemoteBaseUrl)", "例如 https://cdn.example.com/vfs 或 http://127.0.0.1:8080/vfs"),
+                draft.RemoteBaseUrl ?? string.Empty);
+            bool nextAppend = EditorGUILayout.Toggle(
+                new GUIContent("自动追加平台与应用版本", "启用后自动拼接 {Platform}/{AppVersion}，与 VFSBuild 输出目录结构 100% 一致"),
+                draft.AppendPlatformAndAppVersion);
+
+            string sampleSubPath = VFSPaths.GetRemoteAppRootRelativePath(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion);
+            string appendStyleHint = nextAppend
+                ? $"路径样式：{{RemoteBaseUrl}}/{sampleSubPath}/version.txt（与 VFSBuild 多平台/多版本目录结构同构）"
+                : "路径样式：{RemoteBaseUrl}/version.txt（不追加子目录，适用于直接指向单版本扁平目录）";
+            EditorGUILayout.LabelField(appendStyleHint, EditorStyles.miniLabel);
+
+            int nextConcurrency = EditorGUILayout.IntField(
+                new GUIContent("最大下载并发数", "批量下载与 WeakOnline 全量更新的并发连接数上限（最小为 1）"),
+                draft.MaxConcurrentDownloads);
+
+            if (EditorGUI.EndChangeCheck())
             {
-                EditorGUI.BeginChangeCheck();
-                string nextUrl = EditorGUILayout.TextField(
-                    new GUIContent("远端根地址 (RemoteBaseUrl)", "例如 https://cdn.example.com/vfs 或 http://127.0.0.1:8080/vfs"),
-                    draft.RemoteBaseUrl ?? string.Empty);
-                bool nextAppend = EditorGUILayout.Toggle(
-                    new GUIContent("自动追加平台与应用版本", "启用后自动拼接 {Platform}/{AppVersion}，与 VFSBuild 输出目录结构 100% 一致"),
-                    draft.AppendPlatformAndAppVersion);
+                draft.RemoteBaseUrl = nextUrl;
+                draft.AppendPlatformAndAppVersion = nextAppend;
+                draft.MaxConcurrentDownloads = Mathf.Max(1, nextConcurrency);
+                MarkDirty();
+            }
 
-                string sampleSubPath = VFSPaths.GetRemoteAppRootRelativePath(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion);
-                string appendStyleHint = nextAppend
-                    ? $"路径样式：{{RemoteBaseUrl}}/{sampleSubPath}/version.txt（与 VFSBuild 多平台/多版本目录结构同构）"
-                    : "路径样式：{RemoteBaseUrl}/version.txt（不追加子目录，适用于直接指向单版本扁平目录）";
-                EditorGUILayout.LabelField(appendStyleHint, EditorStyles.miniLabel);
-
-                int nextConcurrency = EditorGUILayout.IntField(
-                    new GUIContent("最大下载并发数", "批量下载与 WeakOnline 全量更新的并发连接数上限（最小为 1）"),
-                    draft.MaxConcurrentDownloads);
-
-                if (EditorGUI.EndChangeCheck())
+            string trimmedUrl = (draft.RemoteBaseUrl ?? string.Empty).Trim();
+            if (isRemoteMode)
+            {
+                if (string.IsNullOrEmpty(trimmedUrl))
                 {
-                    draft.RemoteBaseUrl = nextUrl;
-                    draft.AppendPlatformAndAppVersion = nextAppend;
-                    draft.MaxConcurrentDownloads = Mathf.Max(1, nextConcurrency);
-                    MarkDirty();
+                    EditorGUILayout.HelpBox("当前为联网模式，必须填写 RemoteBaseUrl（例如 https://cdn.example.com/vfs）。", MessageType.Error);
                 }
-
-                if (isRemoteMode)
+                else if (!VFSBootConfig.IsValidHttpUrl(trimmedUrl))
                 {
-                    string trimmedUrl = (draft.RemoteBaseUrl ?? string.Empty).Trim();
-                    if (string.IsNullOrEmpty(trimmedUrl))
-                    {
-                        EditorGUILayout.HelpBox("当前为联网模式，必须填写 RemoteBaseUrl（例如 https://cdn.example.com/vfs）。", MessageType.Error);
-                    }
-                    else if (!VFSBootConfig.IsValidHttpUrl(trimmedUrl))
-                    {
-                        EditorGUILayout.HelpBox("RemoteBaseUrl 必须是有效的 http:// 或 https:// 绝对地址。", MessageType.Error);
-                    }
-                    else
-                    {
-                        string preview = draft.ResolveEffectiveRemoteBaseUrl(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion);
-                        EditorGUILayout.Space(2f);
-                        EditorGUILayout.LabelField("最终请求根地址预览：", EditorStyles.miniBoldLabel);
-                        EditorGUILayout.SelectableLabel(preview, EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight + 2f));
-                        EditorGUILayout.LabelField(
-                            $"版本文件完整 URL：{preview}/{VFSPaths.GetRemoteVersionRelativePath()}",
-                            EditorStyles.miniLabel);
-                    }
+                    EditorGUILayout.HelpBox("RemoteBaseUrl 必须是有效的 http:// 或 https:// 绝对地址。", MessageType.Error);
+                }
+                else
+                {
+                    DrawRemoteUrlPreview();
+                }
+            }
+            else if (!string.IsNullOrEmpty(trimmedUrl))
+            {
+                if (!VFSBootConfig.IsValidHttpUrl(trimmedUrl))
+                {
+                    EditorGUILayout.HelpBox(
+                        "预填的 RemoteBaseUrl 不是有效的 http:// 或 https:// 绝对地址（Standalone 离线模式不受影响，但切换为联网模式前需修正）。",
+                        MessageType.Warning);
+                }
+                else
+                {
+                    DrawRemoteUrlPreview();
                 }
             }
 
             EditorGUILayout.EndVertical();
+        }
+
+        private void DrawRemoteUrlPreview()
+        {
+            string preview = draft.ResolveEffectiveRemoteBaseUrl(VFSPaths.CurrentPlatform, VFSEditorPaths.CurrentAppVersion);
+            EditorGUILayout.Space(2f);
+            EditorGUILayout.LabelField("最终请求根地址预览：", EditorStyles.miniBoldLabel);
+            EditorGUILayout.SelectableLabel(preview, EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight + 2f));
+            EditorGUILayout.LabelField(
+                $"版本文件完整 URL：{preview}/{VFSPaths.GetRemoteVersionRelativePath()}",
+                EditorStyles.miniLabel);
         }
 
         private void DrawPreloadSection()

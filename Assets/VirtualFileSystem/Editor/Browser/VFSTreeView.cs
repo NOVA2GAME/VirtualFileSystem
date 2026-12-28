@@ -67,6 +67,17 @@ namespace Nova.VFS.Editor
         private static readonly Color DiskRowDarkBorder = new Color(0.09f, 0.09f, 0.09f, 1f);
         private static readonly Color DiskRowLightBg = new Color(0.71f, 0.71f, 0.71f, 1f);
         private static readonly Color DiskRowLightBorder = new Color(0.58f, 0.58f, 0.58f, 1f);
+        private static readonly Color PingFallbackFill = new Color(0.96f, 0.78f, 0.18f, 0.88f);
+        private static readonly Color PingFallbackBorder = new Color(1f, 0.86f, 0.34f, 1f);
+
+        private static GUIStyle emptyHintStyle;
+        private static GUIStyle pingStyle;
+        private static bool pingStyleChecked;
+
+        private const double PingHoldDuration = 0.85;
+        private const double PingFadeDuration = 0.75;
+        private const double PingTotalDuration = PingHoldDuration + PingFadeDuration;
+        private const double PingCycleWindow = 4.0;
 
         private const string InternalDragKey = "VFS_INTERNAL_DRAG_NODE_IDS";
 
@@ -92,7 +103,15 @@ namespace Nova.VFS.Editor
         private VFSTreeNode modelRoot;
         private readonly Action onTreeModified;
         private readonly Action onSelectionChanged;
+        private readonly Action onRequestRepaint;
         private readonly HashSet<int> usedSubAssetIds = new HashSet<int>();
+
+        // Ping 定位高亮状态（类似 Unity Project / Hierarchy 的黄色胶囊闪烁淡出）
+        private readonly HashSet<int> pingItemIds = new HashSet<int>();
+        private double pingStartTime = -1d;
+        private bool pingUpdateSubscribed;
+        private string lastPingKey = string.Empty;
+        private int lastPingCycleIndex;
 
         // 内部剪贴板（支持跨多选与整棵子树复制/剪切/粘贴）
         private readonly List<VFSTreeNode> clipboardNodes = new List<VFSTreeNode>();
@@ -135,12 +154,18 @@ namespace Nova.VFS.Editor
             }
         }
 
-        public VFSTreeView(TreeViewState state, VFSTreeNode root, Action onTreeModified, Action onSelectionChanged = null)
+        public VFSTreeView(
+            TreeViewState state,
+            VFSTreeNode root,
+            Action onTreeModified,
+            Action onSelectionChanged = null,
+            Action onRequestRepaint = null)
             : base(state)
         {
             modelRoot = root;
             this.onTreeModified = onTreeModified;
             this.onSelectionChanged = onSelectionChanged;
+            this.onRequestRepaint = onRequestRepaint;
             showAlternatingRowBackgrounds = false;
             showBorder = true;
             Reload();
@@ -215,6 +240,262 @@ namespace Nova.VFS.Editor
             return true;
         }
 
+        public bool PingByGuid(string guid, string subAssetName, VFSReferenceFilterKind filterKind)
+        {
+            if (modelRoot == null || string.IsNullOrWhiteSpace(guid))
+                return false;
+
+            string trimmedGuid = guid.Trim();
+            string trimmedSub = subAssetName?.Trim() ?? string.Empty;
+
+            var allMatches = new List<VFSTreeNode>();
+            CollectMatchingLeafNodes(modelRoot, trimmedGuid, allMatches);
+            if (allMatches.Count == 0)
+                return false;
+
+            List<VFSTreeNode> preferred = FilterNodesByKind(allMatches, filterKind);
+            List<VFSTreeNode> matches = preferred.Count > 0 ? preferred : allMatches;
+
+            if (!string.IsNullOrEmpty(searchString))
+                searchString = string.Empty;
+
+            var targetIds = new List<int>(matches.Count);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                VFSTreeNode node = matches[i];
+                ExpandAncestors(node);
+
+                int targetId = node.Id;
+                if (!string.IsNullOrEmpty(trimmedSub))
+                {
+                    if (TryFindSubAssetItemId(node.Id, trimmedSub, out int subItemId))
+                    {
+                        SetExpanded(node.Id, true);
+                        targetId = subItemId;
+                    }
+                }
+
+                if (!targetIds.Contains(targetId))
+                    targetIds.Add(targetId);
+            }
+
+            if (targetIds.Count == 0)
+                return false;
+
+            double now = EditorApplication.timeSinceStartup;
+            string pingKey = $"{(int)filterKind}|{trimmedGuid.ToLowerInvariant()}|{trimmedSub}";
+            if (string.Equals(lastPingKey, pingKey, StringComparison.Ordinal) &&
+                pingStartTime >= 0d &&
+                (now - pingStartTime) <= PingCycleWindow &&
+                targetIds.Count > 1)
+            {
+                lastPingCycleIndex = (lastPingCycleIndex + 1) % targetIds.Count;
+            }
+            else
+            {
+                lastPingKey = pingKey;
+                lastPingCycleIndex = 0;
+            }
+
+            pingItemIds.Clear();
+            for (int i = 0; i < targetIds.Count; i++)
+                pingItemIds.Add(targetIds[i]);
+
+            pingStartTime = now;
+            FrameItem(targetIds[lastPingCycleIndex]);
+            StartPingAnimation();
+            RequestBrowserRepaint();
+            return true;
+        }
+
+        public void StopPingAnimation()
+        {
+            if (pingUpdateSubscribed)
+            {
+                EditorApplication.update -= UpdatePingAnimation;
+                pingUpdateSubscribed = false;
+            }
+
+            pingItemIds.Clear();
+            pingStartTime = -1d;
+        }
+
+        private void StartPingAnimation()
+        {
+            if (pingUpdateSubscribed)
+                return;
+
+            pingUpdateSubscribed = true;
+            EditorApplication.update += UpdatePingAnimation;
+        }
+
+        private void UpdatePingAnimation()
+        {
+            if (pingItemIds.Count == 0 || pingStartTime < 0d)
+            {
+                StopPingAnimation();
+                return;
+            }
+
+            double elapsed = EditorApplication.timeSinceStartup - pingStartTime;
+            if (elapsed >= PingTotalDuration)
+            {
+                StopPingAnimation();
+                RequestBrowserRepaint();
+                return;
+            }
+
+            RequestBrowserRepaint();
+        }
+
+        private void RequestBrowserRepaint()
+        {
+            if (onRequestRepaint != null)
+                onRequestRepaint();
+            else
+                Repaint();
+        }
+
+        private float GetPingAlpha(int itemId)
+        {
+            if (pingStartTime < 0d || pingItemIds.Count == 0 || !pingItemIds.Contains(itemId))
+                return 0f;
+
+            double elapsed = EditorApplication.timeSinceStartup - pingStartTime;
+            if (elapsed < 0d)
+                return 1f;
+            if (elapsed <= PingHoldDuration)
+                return 1f;
+            if (elapsed >= PingTotalDuration)
+                return 0f;
+
+            return 1f - (float)((elapsed - PingHoldDuration) / PingFadeDuration);
+        }
+
+        private void ExpandAncestors(VFSTreeNode node)
+        {
+            VFSTreeNode ancestor = node?.Parent;
+            while (ancestor != null && ancestor.NodeType != VFSNodeType.Root)
+            {
+                SetExpanded(ancestor.Id, true);
+                ancestor = ancestor.Parent;
+            }
+        }
+
+        private bool TryFindSubAssetItemId(int parentNodeId, string subAssetName, out int subItemId)
+        {
+            subItemId = 0;
+            TreeViewItem parentItem = FindItem(parentNodeId, rootItem);
+            if (parentItem == null || !parentItem.hasChildren)
+                return false;
+
+            int caseInsensitiveFallback = 0;
+            for (int i = 0; i < parentItem.children.Count; i++)
+            {
+                if (!(parentItem.children[i] is VFSSubAssetTreeViewItem subItem))
+                    continue;
+
+                if (string.Equals(subItem.Meta.Name, subAssetName, StringComparison.Ordinal))
+                {
+                    subItemId = subItem.id;
+                    return true;
+                }
+
+                if (caseInsensitiveFallback == 0 &&
+                    string.Equals(subItem.Meta.Name, subAssetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    caseInsensitiveFallback = subItem.id;
+                }
+            }
+
+            if (caseInsensitiveFallback != 0)
+            {
+                subItemId = caseInsensitiveFallback;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void CollectMatchingLeafNodes(VFSTreeNode node, string guid, List<VFSTreeNode> output)
+        {
+            if (node == null)
+                return;
+
+            if (node.IsLeafAsset &&
+                !node.IsMissingAsset &&
+                string.Equals(node.Guid, guid, StringComparison.OrdinalIgnoreCase))
+            {
+                output.Add(node);
+            }
+
+            for (int i = 0; i < node.Children.Count; i++)
+                CollectMatchingLeafNodes(node.Children[i], guid, output);
+        }
+
+        private static List<VFSTreeNode> FilterNodesByKind(List<VFSTreeNode> nodes, VFSReferenceFilterKind filterKind)
+        {
+            var result = new List<VFSTreeNode>(nodes.Count);
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                VFSTreeNode n = nodes[i];
+                bool ok;
+                switch (filterKind)
+                {
+                    case VFSReferenceFilterKind.RawFile:
+                        ok = n.ExportsRawFile;
+                        break;
+                    case VFSReferenceFilterKind.Scene:
+                        ok = n.NodeType == VFSNodeType.Scene;
+                        break;
+                    case VFSReferenceFilterKind.Asset:
+                        ok = n.ExportsUnityAsset;
+                        break;
+                    default:
+                        ok = true;
+                        break;
+                }
+                if (ok)
+                    result.Add(n);
+            }
+            return result;
+        }
+
+        private static void DrawPingHighlight(Rect fullRowRect, float contentStartX, float contentWidth, float pingAlpha)
+        {
+            if (Event.current.type != EventType.Repaint || pingAlpha <= 0f)
+                return;
+
+            float pillX = Mathf.Max(fullRowRect.x + 1f, contentStartX - 4f);
+            float maxWidth = Mathf.Max(20f, fullRowRect.xMax - pillX - 2f);
+            float pillWidth = Mathf.Min(maxWidth, contentWidth + 10f);
+            var pillRect = new Rect(pillX, fullRowRect.y, pillWidth, fullRowRect.height);
+
+            if (!pingStyleChecked)
+            {
+                pingStyleChecked = true;
+                pingStyle = GUI.skin != null ? GUI.skin.FindStyle("PR Ping") : null;
+            }
+
+            Color prevColor = GUI.color;
+            if (pingStyle != null)
+            {
+                GUI.color = new Color(1f, 1f, 1f, pingAlpha);
+                pingStyle.Draw(pillRect, false, false, false, false);
+            }
+            else
+            {
+                Color fill = new Color(PingFallbackFill.r, PingFallbackFill.g, PingFallbackFill.b, PingFallbackFill.a * pingAlpha);
+                Color border = new Color(PingFallbackBorder.r, PingFallbackBorder.g, PingFallbackBorder.b, PingFallbackBorder.a * pingAlpha);
+                EditorGUI.DrawRect(pillRect, fill);
+                EditorGUI.DrawRect(new Rect(pillRect.x, pillRect.y, pillRect.width, 1f), border);
+                EditorGUI.DrawRect(new Rect(pillRect.x, pillRect.yMax - 1f, pillRect.width, 1f), border);
+                EditorGUI.DrawRect(new Rect(pillRect.x, pillRect.y, 1f, pillRect.height), border);
+                EditorGUI.DrawRect(new Rect(pillRect.xMax - 1f, pillRect.y, 1f, pillRect.height), border);
+            }
+            GUI.color = prevColor;
+        }
+
         private static VFSTreeNode FindFirstConflictRecursive(VFSTreeNode node)
         {
             if (node == null)
@@ -240,6 +521,7 @@ namespace Nova.VFS.Editor
         public void SetRoot(VFSTreeNode root)
         {
             CancelPendingCreate(reload: false);
+            StopPingAnimation();
             modelRoot = root;
             ClearCutHighlight();
             Reload();
@@ -327,8 +609,20 @@ namespace Nova.VFS.Editor
             bool isCut = clipboardIsCut && cutHighlightIds.Contains(node.Id);
             float alpha = isCut ? 0.45f : 1f;
 
-            // 绘制类型图标（引用文件夹使用独立蓝色着色区分）
+            string suffix = BuildStatusSuffix(node);
+            string displayLabel = string.IsNullOrEmpty(suffix) ? node.Name : $"{node.Name}   {suffix}";
+            GUIStyle labelStyle = node.NodeType == VFSNodeType.Disk ? EditorStyles.boldLabel : EditorStyles.label;
             Texture icon = GetIconForNode(node);
+
+            float pingAlpha = args.isRenaming ? 0f : GetPingAlpha(args.item.id);
+            if (pingAlpha > 0f)
+            {
+                float textWidth = labelStyle.CalcSize(new GUIContent(displayLabel)).x;
+                float iconOffset = icon != null ? IconTotalOffset : 0f;
+                DrawPingHighlight(fullRowRect, rect.x, iconOffset + textWidth, pingAlpha);
+            }
+
+            // 绘制类型图标（引用文件夹使用独立蓝色着色区分）
             if (icon != null)
             {
                 var iconRect = new Rect(rect.x, rect.y, IconWidth, IconWidth);
@@ -349,10 +643,8 @@ namespace Nova.VFS.Editor
                 else
                     GUI.color = new Color(prevColor.r, prevColor.g, prevColor.b, alpha);
 
-                string suffix = BuildStatusSuffix(node);
-                GUIStyle labelStyle = node.NodeType == VFSNodeType.Disk ? EditorStyles.boldLabel : EditorStyles.label;
                 var labelRect = new Rect(rect.x, rect.y - 1, rect.width, rect.height);
-                GUI.Label(labelRect, string.IsNullOrEmpty(suffix) ? node.Name : $"{node.Name}   {suffix}", labelStyle);
+                GUI.Label(labelRect, displayLabel, labelStyle);
             }
 
             GUI.color = prevColor;
@@ -444,6 +736,23 @@ namespace Nova.VFS.Editor
 
             HandleCommandEvent();
             base.OnGUI(rect);
+
+            if (evt.type == EventType.Repaint && (modelRoot == null || modelRoot.Children.Count == 0))
+                DrawEmptyTreeHint(rect);
+        }
+
+        private static void DrawEmptyTreeHint(Rect rect)
+        {
+            if (emptyHintStyle == null)
+            {
+                emptyHintStyle = new GUIStyle(EditorStyles.centeredGreyMiniLabel)
+                {
+                    wordWrap = true,
+                    fontSize = 11
+                };
+            }
+            Rect hintRect = new Rect(rect.x + 16f, rect.y + Mathf.Max(20f, (rect.height - 36f) * 0.42f), Mathf.Max(40f, rect.width - 32f), 36f);
+            GUI.Label(hintRect, "暂无虚拟磁盘\n点击左上角「+」或右键新建虚拟磁盘", emptyHintStyle);
         }
 
         // =====================================================================
@@ -782,7 +1091,7 @@ namespace Nova.VFS.Editor
                 return false;
 
             VFSTreeNode node = vfsItem.Node;
-            return (node.NodeType == VFSNodeType.Disk && !node.IsBuiltInDefaultDisk) ||
+            return node.NodeType == VFSNodeType.Disk ||
                    node.NodeType == VFSNodeType.VirtualFolder;
         }
 
@@ -1140,7 +1449,7 @@ namespace Nova.VFS.Editor
             for (int i = 0; i < nodes.Count; i++)
             {
                 VFSTreeNode node = nodes[i];
-                if (node.IsFromReferenceFolder || node.IsBuiltInDefaultDisk)
+                if (node.IsFromReferenceFolder)
                     continue;
 
                 clipboardNodes.Remove(node);
@@ -1281,7 +1590,7 @@ namespace Nova.VFS.Editor
         {
             for (int i = 0; i < nodes.Count; i++)
             {
-                if (!nodes[i].IsFromReferenceFolder && !nodes[i].IsBuiltInDefaultDisk)
+                if (!nodes[i].IsFromReferenceFolder)
                     return true;
             }
             return false;
@@ -1351,6 +1660,14 @@ namespace Nova.VFS.Editor
             float alpha = isParentCut ? 0.45f : (args.selected ? 1f : 0.88f);
 
             Texture icon = GetIconForSubAsset(subItem);
+            float pingAlpha = GetPingAlpha(args.item.id);
+            if (pingAlpha > 0f)
+            {
+                float textWidth = EditorStyles.label.CalcSize(new GUIContent(subItem.displayName)).x;
+                float iconOffset = icon != null ? IconTotalOffset : 0f;
+                DrawPingHighlight(fullRowRect, rect.x, iconOffset + textWidth, pingAlpha);
+            }
+
             if (icon != null)
             {
                 var iconRect = new Rect(rect.x, rect.y, IconWidth, IconWidth);

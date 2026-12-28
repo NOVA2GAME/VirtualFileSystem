@@ -43,12 +43,12 @@ flowchart TD
 
 ## 2. 编辑器工具与资产配置现状
 
-顶部菜单 `VFS/` 提供 2 个正式入口（另在 Lab 中提供 1 个开发验收入口 `VFS/构建真机验证 Player`）：
+顶部菜单 `VFS/` 仅提供 1 个正式入口 `VFS/虚拟文件系统`（另在 Lab 中提供 1 个开发验收入口 `VFS/构建真机验证 Player`）：
 
 ### 2.1 资源浏览窗口（`VFSBrowser`，菜单 `VFS/虚拟文件系统`）
-- **纯粹的目录树配置视图**：顶部工具栏为新建磁盘（`+`）、搜索框与右侧 **Editor 后端切换图标**（`d_SignalReceiver Icon`，默认 `AssetDatabase` 模拟，点击橙色高亮切换为真实 AB / 远端，状态按项目路径存于 `EditorPrefs`，不污染 SVN）。
+- **纯粹的目录树配置视图**：顶部工具栏为新建磁盘（`+`）、搜索框与右侧 **Editor 后端切换图标**（`d_SignalReceiver Icon`，默认 `AssetDatabase` 模拟，点击橙色高亮切换为真实 AB / 远端，状态按项目路径存于 `EditorPrefs`，不污染 SVN）以及 **构建与分析窗口入口按钮**（`overlays/toolstoggle`，点击打开 `VFSAnalysisWindow`）。
 - **三类目录节点与最小 XML 持久化**：
-  - `Disk`：虚拟磁盘根容器，每盘独立保存为扁平 `Depth` 列表 XML（`Assets/VFS/{DiskName}.xml`，根标签 `<VFSDisk>`），多人分盘协同零冲突；内置不可删除/重命名的 `Default` 磁盘置顶。
+  - `Disk`：虚拟磁盘根容器，每盘独立保存为扁平 `Depth` 列表 XML（`Assets/VFS/{DiskName}.xml`，根标签 `<VFSDisk>`），多人分盘协同零冲突；无内置默认磁盘，全部磁盘按字典序排列并支持自由重命名与删除（0 磁盘时在树区显示居中引导提示）。
   - `VirtualFolder`：手动虚拟子目录；创建/重命名自动防重名追加 `(1)`。
   - `ReferenceFolder`：挂载 Unity 物理目录，由 `VFSAssetSyncPostprocessor` 按变更路径相关性过滤无关资产改动并增量同步物理目录增删改移，子节点在树中只读受保护。
   - 仅纯虚拟节点持久化 `Name`，所有绑定物理资产与引用目录的节点**仅保存 `Guid`**，由 `AssetDatabase` 实时反查（物理删除标红 `Missing`）；同 GUID 允许挂多条虚拟路径（构建自动去重零冗余）；同目录重名标红告警并提供底部 `Fix` 定位。
@@ -62,10 +62,10 @@ flowchart TD
 - **路径寻址契约**：`{DiskName}/{SubFolder}/{AssetName}`（无扩展名，不区分大小写，运行时 O(1) 查找）。
 
 ### 2.2 弱引用与首包强引用审计
-- **弱引用类型**：`VFSAssetReference<T>`、`VFSAssetReference`、`VFSSceneReference`、`VFSRawReference`。仅序列化 `Asset GUID + 可选 subAssetName`，不产生硬引用；相等性比较包含引用种类（`Asset` / `Scene` / `RawFile`），同 GUID 混合集合互不碰撞；自定义绘制器内置 VFS 目录树选择窗（`VFSAssetPickerWindow`），支持主/子资产拖拽与未入库资产一键加入 `Default` 磁盘。
+- **弱引用类型**：`VFSAssetReference<T>`、`VFSAssetReference`、`VFSSceneReference`、`VFSRawReference`。仅序列化 `Asset GUID + 可选 subAssetName`，不产生硬引用；相等性比较包含引用种类（`Asset` / `Scene` / `RawFile`），同 GUID 混合集合互不碰撞；自定义绘制器在右侧 Picker 圆点处垫淡绿色底色以与原生强引用区分，数组/`List` 元素省略无意义的 GUID 标签并铺满整行，内置 VFS 目录树选择窗（`VFSAssetPickerWindow`），支持主/子资产拖拽与未入库资产下拉选择已有虚拟磁盘加入（同盘子树已有该 GUID 时自动就地升级 `AssetAndRaw`）。
 - **首包强引用告警（`VFSReferenceAuditUtility`）**：分析与构建时扫描 `EditorBuildSettings.scenes`（启用场景）与 `Assets/**/Resources/` 依赖链，发现强引用 VFS 资产时明确告警并支持定位，不做隐式改写。
 
-### 2.3 构建与分析窗口（`VFSAnalysisWindow`，菜单 `VFS/构建与分析`）
+### 2.3 构建与分析窗口（`VFSAnalysisWindow`，由 `VFSBrowser` 工具栏按钮打开）
 - **Tab 0「构建与部署」（`VFSBuildDeployPanel`）**：
   1. **构建配置**：快捷同步编辑 `应用版本 (AppVersion)`（即 `PlayerSettings.bundleVersion`）、手动输入 `资源版本 (ResVersion)`（实时校验格式与防覆盖拦截）、并列提供 **「试算分析（HH:mm:ss）」** 与 **「一键构建资源包」**。
   2. **差量导出**：恒定高度区域，按 **`应用`** → **`基准` → `目标`** 实时预览变更包数与体积，点击 **`差量导出 ▾`** 导出文件夹或 `.zip`（不足 2 个版本或基准与目标相同时自动置灰）。
@@ -73,7 +73,7 @@ flowchart TD
   4. **底部随包状态条**：实时展示当前 `StreamingAssets/Nova/{Platform}/` 状态（空 / 完整 / 部分随包 / 异常 / 应用版本不匹配告警），附 **`清空随包`** 与 **`打开`** 按钮。
 - **Tab 1「依赖与分包分析」（`VFSAnalysisPanel`）**：
   - 尚无分析结果前页签自动置灰；试算或正式构建后自动激活并同步结果；
-  - 提供 KPI 摘要条、并排等高的「包分类构成（点击联动筛选）」与「包体积分布（4 色堆叠柱状图：显式 / 共享 / 场景 / Raw，悬停展示明细）」卡片、强引用告警面板，以及上下可拖动的排序包表与资产/依赖/被依赖三子页签详情检视器。
+  - 提供 KPI 摘要条、并排等高的「包分类构成（点击联动筛选）」与「包体积分布（4 色堆叠柱状图：显式 / 共享 / 场景 / Raw，悬停展示明细）」卡片、强引用告警面板，以及上下可拖动的排序包表与资产/依赖/被依赖三子页签详情检视器（包含资产/内联列表支持体积/路径/类型多维排序与按资产类型体积占比芯片筛选，依赖/被依赖列表支持体积/名称/分组排序，列表均采用视口裁剪虚拟滚动）。
 
 ---
 

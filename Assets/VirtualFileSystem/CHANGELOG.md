@@ -5,16 +5,28 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-28
+
+### Added
+- **Inspector 弱引用与 VFS 目录树双联动 Ping 定位**：点击 `VFSAssetReference` / `VFSSceneReference` / `VFSRawReference` 字段时，在继续 `EditorGUIUtility.PingObject` 定位 Project 原资产的同时，联动通知已打开的 `VFSBrowser` 窗口自动展开祖先目录（含 Multiple Sprite 等子资产行）、滚动定位并播放黄色圆角胶囊高亮淡出效果（不抢占 Inspector 焦点，未打开 `VFSBrowser` 时不强行弹窗；同 GUID 多挂载点支持全部高亮并在连续点击时循环切换）。
+- **弱引用绘制器视觉与数组展示优化**：在 `VFSAssetReferenceDrawer` 右侧 Picker 圆点处叠加淡绿色半透明底色与细分隔线，直观区分弱引用与原生强引用字段；当弱引用作为数组/`List` 直接元素时自动省略无意义的 32 位 GUID 左侧标签并让框体铺满整行。
+- **`VFSBrowser` 零磁盘空态引导**：目录树无任何虚拟磁盘时在视图中央绘制引导提示（支持左上角 `+` 或右键快速新建磁盘）。
+
+### Changed
+- **取消内置 `Default` 虚拟磁盘，改由弱引用弹窗选盘加入**：移除强制置顶且不可改名/删除的内置 `Default` 磁盘设计（原有 `Default.xml` 自动降级为普通磁盘可自由管理）；`VFSDiskStore` 提供 `GetDisks` / `WillUpgradeExistingAssetInDisk` / `AddAssetToDisk`；弱引用「尚未加入 VFS / 尚未以 Raw 加入 VFS」按钮改为下拉选择当前已有磁盘插入，若目标磁盘子树中已存在同 GUID 节点则自动就地升级为 `AssetAndRaw`（0 磁盘时提供快捷入口打开 `VFSBrowser`）。
+- **收拢顶部菜单入口**：移除 `VFS/构建与分析` 与 `VFS/启动配置` 两项顶菜单，导出包仅保留 `VFS/虚拟文件系统` 唯一顶菜单入口；在 `VFSBrowser` 顶部工具栏后端切换按钮右侧新增构建与分析入口按钮（图标优先使用 `overlays/toolstoggle`），点击直达 `VFSAnalysisWindow` 并在窗口 Tab 栏人工切换「构建与部署 / 依赖与分包分析 / 启动配置」。
+- **`Standalone` 模式允许预填并保留远端冗余参数**：`VFSBootConfigPanel` 在 `PlayMode == Standalone` 时不再禁用远端根地址、追加平台/版本开关与并发下载数输入框，支持提前预填并随 `vfs_config.xml` 保存（预填合法 URL 时实时展示预览，运行期 `Standalone` 仍保持 100% 离线零网络行为），便于现场仅改 `PlayMode` 即可切为联网热更而无需重填地址；补充 `Standalone_PreservesRedundantRemoteFieldsInXml_AndDoesNotCreateRemoteSource` 单元测试。
+
 ## [1.3.0] - 2026-12-28
 
 ### Added
-- **超大场景独占纯叶子二次拆分（方案 A+）**：在 `VFSBundleGrouper` 中新增针对大型独立美术场景的独占纯叶子自动拆分策略（`SplitLargeSceneExclusiveLeaves`），解决纯美术场景因内联海量独占贴图/模型导致微调 `.unity` 需重打、重下整包的痛点，且数学上保证零冗余、零造环、卸载生命周期 100% 随所属场景：
+- **超大场景独占纯叶子二次拆分**：在 `VFSBundleGrouper` 中新增针对大型独立美术场景的独占纯叶子自动拆分策略（`SplitLargeSceneExclusiveLeaves`），解决纯美术场景因内联海量独占贴图/模型导致微调 `.unity` 需重打、重下整包的痛点，且数学上保证零冗余、零造环、卸载生命周期 100% 随所属场景：
   - **门禁触发**：仅当 `SceneBundle` 的独占内联源体积 `≥ 64 MB` 时触发，中小型场景保持 `1 场景 = 1 包`；
   - **单轮快照纯叶子剥离**：仅剥离直接依赖为空或仅指向已分配共享包/常驻 Shader 包的纯叶子独占资产，Prefab / 材质 / 动画等非叶子资产继续留在场景主包内；
   - **三档粒度分流**：单文件 `≥ 16 MB` 按资产 GUID 独立成包（`scene_excl_large_<assetGuid>`）；其余中小纯叶子按 `MD5(sceneGuid)` 隔离作用域后按物理目录聚包（`scene_excl_<sceneHash>_dir_<dirHash>`），其中 `< 2 MB` 碎目录保留场景内联防碎包，`≥ 128 MB` 超重扁平目录自动按 GUID FNV-1a 哈希拆入固定 8 个确定性子桶（`scene_excl_<sceneHash>_dir_<dirHash>_00..07`），增删资源零跳桶；
   - **脚本级参数配置与日志**：`VFSGroupingOptions` 新增 5 个默认阈值属性（支持通过 `VFSBuildPipeline.SetGroupingOptions` 调整，设 `SceneExclusiveSplitThresholdBytes = 0` 可关闭），`VFSGroupingResult` 与 `VFSBuildPipeline` 构建日志同步输出场景拆包统计。
 - **分析面板场景独占拆包展示与 `.asset` 主资产类型精准归类**：`VFSAnalysisPanel` 新增 `场景独占拆包` 分类筛选、分类统计行（`SceneExcl`）、KPI 拆包统计与 `SceneLarge` / `SceneDir` / `SceneBucket` 标签（4 色体积分布归入 `场景` 分段）；对 `.asset` 后缀文件新增按主资产类型缓存识别，避免序列化 `Texture2D` / `Cubemap` / `Mesh` 资产被误归入「其他」。
-- **自动化测试覆盖**：在 `VFSBundleGrouperTests` 中新增 4 条方案 A+ 边界、零跳桶、双场景同目录零碰撞及关闭开关回归测试，并同步补齐 `VFSManifestAndPathTests` 默认参数断言。
+- **自动化测试覆盖**：在 `VFSBundleGrouperTests` 中新增 4 条场景独占拆包边界、零跳桶、双场景同目录零碰撞及关闭开关回归测试，并同步补齐 `VFSManifestAndPathTests` 默认参数断言。
 
 ## [1.2.1] - 2026-12-28
 

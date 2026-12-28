@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
 using UnityEngine;
@@ -7,16 +8,21 @@ namespace Nova.VFS.Editor
 {
     /// <summary>
     /// VFSAssetReference / VFSAssetReference&lt;T&gt; / VFSSceneReference / VFSRawReference 的自定义 Inspector 绘制器：
-    /// - 仿原生 EditorGUI.ObjectField 外观，支持拖拽主资产与子资产（Sprite/AnimationClip/Mesh 等）
+    /// - 仿原生 EditorGUI.ObjectField 外观，支持拖拽主资产与子资产（Sprite/AnimationClip/Mesh 等），并在右侧 Picker 圆点处以淡绿色底色与原生强引用区分
     /// - 点击右侧 Picker 按钮弹出 VFS 专属目录树选择窗（自动按类型过滤）
+    /// - 数组/List 元素省略无意义的 GUID 左侧标签，框体铺满整行
     /// - 正确处理多选混合态（showMixedValue）
-    /// - 严格区分「原资产已丢失（Missing Asset）」与「尚未加入 VFS（Not in VFS + 一键加入 Default 虚拟磁盘）」
+    /// - 严格区分「原资产已丢失（Missing Asset）」与「尚未加入 VFS（Not in VFS + 弹出已有虚拟磁盘菜单插入/升级）」
     /// - 不显示 VFS 逻辑路径，尊重同一资产允许在 VFS 多处配置的语义
     /// </summary>
     [CustomPropertyDrawer(typeof(VFSAssetReference), true)]
     public sealed class VFSAssetReferenceDrawer : PropertyDrawer
     {
         private const float PickerButtonWidth = 18f;
+        private static readonly Color PickerBadgeDarkOverlay = new Color(0.24f, 0.80f, 0.45f, 0.28f);
+        private static readonly Color PickerBadgeLightOverlay = new Color(0.18f, 0.72f, 0.36f, 0.24f);
+        private static readonly Color PickerDividerDark = new Color(0.24f, 0.80f, 0.45f, 0.45f);
+        private static readonly Color PickerDividerLight = new Color(0.16f, 0.60f, 0.32f, 0.38f);
         private static GUIStyle objectFieldBoxStyle;
         private static GUIStyle pickerButtonStyle;
 
@@ -55,11 +61,14 @@ namespace Nova.VFS.Editor
 
             float line = EditorGUIUtility.singleLineHeight;
             var firstLineRect = new Rect(position.x, position.y, position.width, line);
+            bool isArrayElement = IsArrayElementProperty(property);
 
-            EditorGUI.BeginProperty(position, label, property);
+            EditorGUI.BeginProperty(position, isArrayElement ? GUIContent.none : label, property);
 
             int controlId = GUIUtility.GetControlID(FocusType.Keyboard, firstLineRect);
-            Rect valueRect = EditorGUI.PrefixLabel(firstLineRect, controlId, label);
+            Rect valueRect = isArrayElement
+                ? EditorGUI.IndentedRect(firstLineRect)
+                : EditorGUI.PrefixLabel(firstLineRect, controlId, label);
             Rect pickerRect = new Rect(valueRect.xMax - PickerButtonWidth - 1f, valueRect.y + 1f, PickerButtonWidth, valueRect.height - 2f);
             Rect boxClickRect = new Rect(valueRect.x, valueRect.y, Mathf.Max(20f, valueRect.width - PickerButtonWidth - 1f), valueRect.height);
 
@@ -68,13 +77,15 @@ namespace Nova.VFS.Editor
                 : null;
 
             HandleDragAndDrop(valueRect, property, guidProp, subProp, expectedType, filterKind);
-            HandleFieldEvents(boxClickRect, controlId, guidProp, subProp, resolvedObj, state);
+            HandleFieldEvents(boxClickRect, controlId, guidProp, subProp, resolvedObj, state, guid, subAssetName, filterKind);
 
             // 1. 绘制仿原生 ObjectField 主体框（覆盖完整 valueRect，右侧为内嵌圆圈预留内边距）
             DrawObjectFieldBox(valueRect, controlId, state, resolvedObj, assetPath, guid, subAssetName, typeLabel);
 
-            // 2. 绘制内嵌于框体最右侧的原生圆圈 Picker 按钮（点击弹出 VFS 专属目录树选择窗）
-            if (GUI.Button(pickerRect, GUIContent.none, GetPickerButtonStyle()))
+            // 2. 绘制内嵌圆圈 Picker 按钮，并后绘淡绿色半透明叠加层（原生 ObjectFieldButton 贴图不透明，后绘才能与原生强引用区分）
+            bool pickerClicked = GUI.Button(pickerRect, GUIContent.none, GetPickerButtonStyle());
+            DrawPickerBadgeOverlay(pickerRect);
+            if (pickerClicked)
             {
                 SerializedObject targetSo = property.serializedObject;
                 string propPath = property.propertyPath;
@@ -109,7 +120,7 @@ namespace Nova.VFS.Editor
             if (state == ReferenceVisualState.MissingAsset || state == ReferenceVisualState.NotInVfs)
             {
                 var statusRect = new Rect(valueRect.x, position.y + line + 2f, valueRect.width, line);
-                DrawStatusActionRow(statusRect, state, filterKind, assetPath, guidProp, subProp);
+                DrawStatusActionRow(statusRect, state, filterKind, assetPath, guid, guidProp, subProp);
             }
 
             EditorGUI.EndProperty();
@@ -227,11 +238,31 @@ namespace Nova.VFS.Editor
             GUI.color = prevColor;
         }
 
+        private static bool IsArrayElementProperty(SerializedProperty property)
+        {
+            string path = property?.propertyPath;
+            return !string.IsNullOrEmpty(path) &&
+                   path[path.Length - 1] == ']' &&
+                   path.IndexOf(".Array.data[", StringComparison.Ordinal) >= 0;
+        }
+
+        private static void DrawPickerBadgeOverlay(Rect pickerRect)
+        {
+            if (Event.current.type != EventType.Repaint)
+                return;
+
+            Color badgeOverlay = EditorGUIUtility.isProSkin ? PickerBadgeDarkOverlay : PickerBadgeLightOverlay;
+            Color divider = EditorGUIUtility.isProSkin ? PickerDividerDark : PickerDividerLight;
+            EditorGUI.DrawRect(pickerRect, badgeOverlay);
+            EditorGUI.DrawRect(new Rect(pickerRect.x, pickerRect.y, 1f, pickerRect.height), divider);
+        }
+
         private static void DrawStatusActionRow(
             Rect rowRect,
             ReferenceVisualState state,
             VFSReferenceFilterKind filterKind,
             string assetPath,
+            string guid,
             SerializedProperty guidProp,
             SerializedProperty subProp)
         {
@@ -255,9 +286,9 @@ namespace Nova.VFS.Editor
                 return;
             }
 
-            // NotInVfs：提供一键加入 Default 虚拟磁盘按钮
+            // NotInVfs：点击弹出当前已有虚拟磁盘列表进行插入添加或模式升级
             bool isRawTarget = filterKind == VFSReferenceFilterKind.RawFile;
-            const float addBtnW = 112f;
+            const float addBtnW = 102f;
             var warnRect = new Rect(rowRect.x, rowRect.y, Mathf.Max(40f, rowRect.width - addBtnW - 4f), rowRect.height);
             var addBtnRect = new Rect(warnRect.xMax + 4f, rowRect.y, addBtnW, rowRect.height);
 
@@ -266,9 +297,40 @@ namespace Nova.VFS.Editor
             EditorGUI.LabelField(warnRect, isRawTarget ? "尚未以 Raw 加入 VFS" : "尚未加入 VFS 目录树", EditorStyles.miniBoldLabel);
             GUI.color = prevColor;
 
-            string btnText = isRawTarget ? $"Raw加入 {VFSEditorPaths.DefaultDiskName}" : $"加入 {VFSEditorPaths.DefaultDiskName}";
-            if (GUI.Button(addBtnRect, btnText, EditorStyles.miniButton))
-                VFSDiskStore.AddAssetToDefaultDisk(assetPath, isRawTarget ? VFSRawMode.RawOnly : (VFSRawMode?)null);
+            string btnText = isRawTarget ? "Raw加入磁盘" : "加入磁盘";
+            if (EditorGUI.DropdownButton(addBtnRect, new GUIContent(btnText), FocusType.Passive, EditorStyles.miniPullDown))
+                ShowAddToDiskMenu(addBtnRect, assetPath, guid, isRawTarget ? VFSRawMode.RawOnly : (VFSRawMode?)null);
+        }
+
+        private static void ShowAddToDiskMenu(Rect buttonRect, string assetPath, string guid, VFSRawMode? requestedRawMode)
+        {
+            List<VFSTreeNode> disks = VFSDiskStore.GetDisks();
+            var menu = new GenericMenu();
+
+            if (disks.Count == 0)
+            {
+                menu.AddDisabledItem(new GUIContent("暂无虚拟磁盘"));
+                menu.AddSeparator("");
+                menu.AddItem(new GUIContent("打开 VFS 虚拟文件系统..."), false, VFSBrowser.OpenWindow);
+            }
+            else
+            {
+                for (int i = 0; i < disks.Count; i++)
+                {
+                    VFSTreeNode disk = disks[i];
+                    string diskName = disk.Name;
+                    string safeLabel = diskName.Replace('/', '_');
+                    bool willUpgrade = VFSDiskStore.WillUpgradeExistingAssetInDisk(disk, guid, requestedRawMode);
+                    string itemText = willUpgrade ? $"{safeLabel} (升级为 Asset+Raw)" : safeLabel;
+
+                    menu.AddItem(
+                        new GUIContent(itemText),
+                        false,
+                        () => VFSDiskStore.AddAssetToDisk(diskName, assetPath, requestedRawMode));
+                }
+            }
+
+            menu.DropDown(buttonRect);
         }
 
         private static void HandleFieldEvents(
@@ -277,7 +339,10 @@ namespace Nova.VFS.Editor
             SerializedProperty guidProp,
             SerializedProperty subProp,
             UnityEngine.Object resolvedObj,
-            ReferenceVisualState state)
+            ReferenceVisualState state,
+            string guid,
+            string subAssetName,
+            VFSReferenceFilterKind filterKind)
         {
             Event evt = Event.current;
             if (evt == null)
@@ -286,8 +351,13 @@ namespace Nova.VFS.Editor
             if (evt.type == EventType.MouseDown && evt.button == 0 && fieldRect.Contains(evt.mousePosition))
             {
                 GUIUtility.keyboardControl = controlId;
-                if (state != ReferenceVisualState.Mixed && resolvedObj != null)
-                    EditorGUIUtility.PingObject(resolvedObj);
+                if (state != ReferenceVisualState.Mixed)
+                {
+                    if (resolvedObj != null)
+                        EditorGUIUtility.PingObject(resolvedObj);
+                    if (state == ReferenceVisualState.ValidInVfs && !string.IsNullOrEmpty(guid))
+                        VFSBrowser.PingAssetByGuid(guid, subAssetName, filterKind);
+                }
                 evt.Use();
                 return;
             }

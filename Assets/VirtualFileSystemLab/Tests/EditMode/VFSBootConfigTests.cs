@@ -57,6 +57,30 @@ namespace Nova.VFS.Tests.EditMode
         }
 
         [Test]
+        public void Standalone_PreservesRedundantRemoteFieldsInXml_AndDoesNotCreateRemoteSource()
+        {
+            var cfg = new VFSBootConfig
+            {
+                PlayMode = VFSPlayMode.Standalone,
+                RemoteBaseUrl = "https://cdn.example.com/vfs",
+                AppendPlatformAndAppVersion = false,
+                MaxConcurrentDownloads = 6
+            };
+
+            string xml = cfg.ToXmlString();
+            VFSBootConfig parsed = VFSBootConfig.ParseXml(xml, "test/standalone_redundant_remote.xml");
+
+            Assert.AreEqual(VFSPlayMode.Standalone, parsed.PlayMode);
+            Assert.AreEqual("https://cdn.example.com/vfs", parsed.RemoteBaseUrl);
+            Assert.IsFalse(parsed.AppendPlatformAndAppVersion);
+            Assert.AreEqual(6, parsed.MaxConcurrentDownloads);
+
+            VFSInitOptions opts = parsed.ToInitOptions();
+            Assert.AreEqual(VFSPlayMode.Standalone, opts.PlayMode);
+            Assert.IsNull(opts.RemoteFileSource, "Standalone 模式下保留的远端冗余参数不应在运行期创建 RemoteFileSource。");
+        }
+
+        [Test]
         public void ParseXml_SupportsUtf8Bom_CaseInsensitiveValues_AndOptionalRuntimeDefaults()
         {
             const string xmlWithBom =

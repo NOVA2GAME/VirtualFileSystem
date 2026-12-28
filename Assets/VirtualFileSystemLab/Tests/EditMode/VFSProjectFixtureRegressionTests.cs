@@ -45,7 +45,7 @@ namespace Nova.VFS.Tests.EditMode
 
         [Test]
         [Category("Daily")]
-        public void EditorConfig_DefaultDiskPinned_XmlSingleSourceOfTruth_GuidIndex_AndSubAssetImport()
+        public void EditorConfig_NoBuiltInDefaultDisk_XmlSingleSourceOfTruth_GuidIndex_AndSubAssetImport()
         {
             string testDiskXmlPath = RequireTestDiskXml();
 
@@ -54,11 +54,20 @@ namespace Nova.VFS.Tests.EditMode
             Assert.IsTrue(rawXml.Contains("<VFSDisk Name=\"TestVFS\">"));
             Assert.IsFalse(rawXml.Contains("Path="), "扁平 XML 不应包含冗余 Path 属性。");
 
-            // 2. 内置 Default 磁盘置顶、无重名冲突、O(1) GUID 索引与多路径索引完整
+            // 2. 不再自动补建内置 Default 磁盘；已有磁盘按字典序排列、无重名冲突、O(1) GUID 索引与多路径索引完整
             VFSTreeNode root = VFSDiskStore.LoadAll();
-            Assert.GreaterOrEqual(root.Children.Count, 2);
-            Assert.IsTrue(root.Children[0].IsBuiltInDefaultDisk, "内置 Default 磁盘必须固定排在首位。");
+            List<VFSTreeNode> disks = VFSDiskStore.GetDisks(root);
+            Assert.GreaterOrEqual(disks.Count, 1);
+            Assert.IsFalse(disks.Any(d => string.Equals(d.Name, "Default", StringComparison.OrdinalIgnoreCase)),
+                "取消内置 Default 磁盘后，LoadAll 不应自动补建 Default 磁盘。");
+            Assert.IsTrue(disks.Any(d => string.Equals(d.Name, "TestVFS", StringComparison.OrdinalIgnoreCase)));
             Assert.AreEqual(0, root.ValidateTreeConflicts(), "TestVFS 配置不应存在同目录重名冲突。");
+
+            // 同盘子树中已以 Asset 存在的资产，若以 Raw 模式加入该盘应判定为就地升级 AssetAndRaw
+            VFSTreeNode testDisk = disks.First(d => string.Equals(d.Name, "TestVFS", StringComparison.OrdinalIgnoreCase));
+            string heroGuid = AssetDatabase.AssetPathToGUID(HeroPath);
+            Assert.IsTrue(VFSDiskStore.WillUpgradeExistingAssetInDisk(testDisk, heroGuid, VFSRawMode.RawOnly),
+                "TestVFS 子树中已有 Asset 模式的 Hero，按 Raw 模式加入该盘应触发就地升级 AssetAndRaw。");
 
             string coinGuid = AssetDatabase.AssetPathToGUID(CoinPath);
             Assert.IsTrue(VFSDiskStore.HasGuid(coinGuid));

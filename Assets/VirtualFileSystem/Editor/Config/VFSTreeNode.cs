@@ -51,10 +51,6 @@ namespace Nova.VFS.Editor
         public VFSTreeNode Parent { get; private set; }
         public List<VFSTreeNode> Children { get; } = new List<VFSTreeNode>();
 
-        public bool IsBuiltInDefaultDisk =>
-            NodeType == VFSNodeType.Disk &&
-            string.Equals(Name, VFSEditorPaths.DefaultDiskName, StringComparison.OrdinalIgnoreCase);
-
         public bool IsFolder =>
             NodeType == VFSNodeType.Root ||
             NodeType == VFSNodeType.Disk ||
@@ -185,8 +181,6 @@ namespace Nova.VFS.Editor
         {
             Children.Sort((a, b) =>
             {
-                if (a.IsBuiltInDefaultDisk != b.IsBuiltInDefaultDisk)
-                    return a.IsBuiltInDefaultDisk ? -1 : 1;
                 if (a.IsFolder != b.IsFolder)
                     return a.IsFolder ? -1 : 1;
                 return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);

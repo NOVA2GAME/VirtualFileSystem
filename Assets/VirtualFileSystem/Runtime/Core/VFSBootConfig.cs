@@ -480,7 +480,7 @@ namespace Nova.VFS
             if (!File.Exists(configPath))
             {
                 throw new FileNotFoundException(
-                    $"未找到 VFS 启动配置文件：{configPath}。请在 Unity 编辑器「VFS > 构建与分析 > 启动配置」中生成并保存配置文件。",
+                    $"未找到 VFS 启动配置文件：{configPath}。请在 Unity 编辑器「VFS > 虚拟文件系统」工具栏打开「构建与分析 > 启动配置」生成并保存配置文件。",
                     configPath);
             }
 

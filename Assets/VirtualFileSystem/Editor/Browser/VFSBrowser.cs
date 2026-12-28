@@ -8,7 +8,7 @@ namespace Nova.VFS.Editor
     /// <summary>
     /// VFS 资源目录树配置窗口（菜单：VFS/虚拟文件系统）：
     /// 专注虚拟磁盘与资产目录树配置、搜索与 Editor 运行后端切换；
-    /// 依赖分析与构建部署合并在独立窗口 VFSAnalysisWindow（菜单：VFS/构建与分析）。
+    /// 右侧工具栏提供直达独立构建与分析窗口（VFSAnalysisWindow）的入口。
     /// </summary>
     public sealed class VFSBrowser : EditorWindow
     {
@@ -37,7 +37,37 @@ namespace Nova.VFS.Editor
             InitializeTree();
         }
 
+        private void OnDisable()
+        {
+            treeView?.StopPingAnimation();
+        }
+
         internal VFSTreeNode CurrentTreeRoot => treeView?.ModelRoot;
+
+        /// <summary>
+        /// 在所有已打开的 VFSBrowser 窗口中联动 Ping 定位指定 GUID（及可选子资产），不自动打开未开启的窗口。
+        /// </summary>
+        internal static void PingAssetByGuid(
+            string guid,
+            string subAssetName = null,
+            VFSReferenceFilterKind filterKind = VFSReferenceFilterKind.Any)
+        {
+            if (string.IsNullOrWhiteSpace(guid))
+                return;
+
+            VFSBrowser[] browsers = Resources.FindObjectsOfTypeAll<VFSBrowser>();
+            for (int i = 0; i < browsers.Length; i++)
+            {
+                if (browsers[i] != null)
+                    browsers[i].PingAsset(guid, subAssetName, filterKind);
+            }
+        }
+
+        private void PingAsset(string guid, string subAssetName, VFSReferenceFilterKind filterKind)
+        {
+            if (treeView != null && treeView.PingByGuid(guid, subAssetName, filterKind))
+                Repaint();
+        }
 
         public void NotifyExternalTreeChanged()
         {
@@ -56,7 +86,8 @@ namespace Nova.VFS.Editor
                     VFSDiskStore.SaveAll(treeView.ModelRoot);
                     Repaint();
                 },
-                onSelectionChanged: Repaint);
+                onSelectionChanged: Repaint,
+                onRequestRepaint: Repaint);
 
             searchField = new SearchField();
             searchField.downOrUpArrowKeyPressed += treeView.SetFocusAndEnsureSelectedItem;
@@ -82,6 +113,7 @@ namespace Nova.VFS.Editor
             treeView.searchString = searchField.OnGUI(searchRect, treeView.searchString);
 
             DrawEditorBackendToolbarToggle();
+            DrawOpenAnalysisWindowToolbarButton();
             EditorGUILayout.EndHorizontal();
 
             Rect viewRect = EditorGUILayout.GetControlRect(false, GUILayout.ExpandHeight(true));
@@ -124,6 +156,35 @@ namespace Nova.VFS.Editor
 
             if (nextUseRuntime != useRuntime)
                 VFSEditorSettings.UseRuntimeBundleInEditor = nextUseRuntime;
+        }
+
+        private static void DrawOpenAnalysisWindowToolbarButton()
+        {
+            Texture toolsIcon = LoadAnalysisToolbarIcon();
+            const string tooltip = "打开构建与分析窗口（构建与部署 / 依赖与分包分析 / 启动配置）";
+            var content = toolsIcon != null
+                ? new GUIContent(toolsIcon, tooltip)
+                : new GUIContent("构建", tooltip);
+
+            if (GUILayout.Button(content, EditorStyles.toolbarButton, GUILayout.Width(28f)))
+                VFSAnalysisWindow.OpenWindow();
+        }
+
+        private static Texture LoadAnalysisToolbarIcon()
+        {
+            if (EditorGUIUtility.isProSkin)
+            {
+                Texture darkTex = EditorGUIUtility.FindTexture("d_overlays/toolstoggle")
+                    ?? EditorGUIUtility.FindTexture("d_Overlays/ToolsToggle");
+                if (darkTex != null)
+                    return darkTex;
+            }
+
+            return EditorGUIUtility.FindTexture("overlays/toolstoggle")
+                ?? EditorGUIUtility.FindTexture("Overlays/ToolsToggle")
+                ?? EditorGUIUtility.IconContent("overlays/toolstoggle")?.image
+                ?? EditorGUIUtility.FindTexture("d_Settings")
+                ?? EditorGUIUtility.FindTexture("Settings");
         }
 
         private void DrawConflictWarningBar(int conflicts)

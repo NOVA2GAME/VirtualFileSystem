@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.3.0-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.3.1-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -144,10 +144,10 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 
 ```text
 # GitHub
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.1
 
 # Gitee 镜像
-https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.1
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -157,7 +157,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.1"
   }
 }
 ```
@@ -167,7 +167,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0"
+    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.1"
   }
 }
 ```
@@ -182,10 +182,10 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 
 ## 快速开始：三步接入
 
-1. **配置资产**：打开顶部菜单 **`VFS > 虚拟文件系统`**，点击左上角 `+` 新建虚拟磁盘（或直接使用默认 `Default` 磁盘），将资产或文件夹拖入目录树，配置会自动保存到 `Assets/VFS/*.xml`。
+1. **配置资产**：打开顶部菜单 **`VFS > 虚拟文件系统`**，点击左上角 `+`（或右键空白区域）新建虚拟磁盘，将资产或文件夹拖入目录树，配置会自动保存到 `Assets/VFS/*.xml`。
 2. **构建与生成启动配置**：
-   - 打开 **`VFS > 构建与分析`**，在「构建与部署」页确认 `应用版本 (AppVersion)` 并输入本次 `资源版本 (ResVersion)`，点击 **`一键构建资源包`**；按需在历史版本行点击 **`全量导出 ▾ > 覆盖到 StreamingAssets 目录`** 或导出上传至 HTTP 服务器。
-   - 切换至 **`启动配置`** 页签（或直接点菜单 **`VFS > 启动配置`**），选择运行模式（如 `Standalone` / `WeakOnline` / `Online`）并点击 **`生成并保存配置`**，写出 `Assets/StreamingAssets/Nova/vfs_config.xml`（真实运行后端必选；Editor `AssetDatabase` 模拟后端可免配置直接开发）。
+   - 点击 `VFSBrowser` 顶部工具栏最右侧的 **构建与分析** 图标按钮打开 `VFS 构建与分析` 窗口，在「构建与部署」页确认 `应用版本 (AppVersion)` 并输入本次 `资源版本 (ResVersion)`，点击 **`一键构建资源包`**；按需在历史版本行点击 **`全量导出 ▾ > 覆盖到 StreamingAssets 目录`** 或导出上传至 HTTP 服务器。
+   - 切换至窗口内 **`启动配置`** 页签，选择运行模式（如 `Standalone` / `WeakOnline` / `Online`，`Standalone` 模式下也可提前预填远端配置作为备用参数）并点击 **`生成并保存配置`**，写出 `Assets/StreamingAssets/Nova/vfs_config.xml`（真实运行后端必选；Editor `AssetDatabase` 模拟后端可免配置直接开发）。
 3. **无参启动初始化**：在游戏入口场景中直接无参调用 `VirtualFileSystem.InitAsync()`，随后即可按虚拟路径或弱引用加载任意资源；运行期动态参数由业务代码按需通过 API 覆盖。
 
 ```csharp
@@ -220,10 +220,10 @@ public class GameBoot : MonoBehaviour
 - **细粒度 RawFile（右键 `Raw Mode`）**：
   - `DefaultAsset`（`.bin` / `.db` / `.zip` 等）自动识别为 `RawFile`；
   - Unity 可导入资产（如 `.png` / `.json` / `.bytes`）可单独设为 `Asset`、`Raw Only` 或 **`Asset + Raw`**（同一路径同时支持 `LoadAsset` 和 `LoadRawFile`）。
-- **Editor 后端切换**：搜索栏右侧信号图标（`d_SignalReceiver Icon`）默认走 `AssetDatabase` 模拟（零打包开销，且不依赖 `vfs_config.xml`），点击橙色高亮切换为**真实 AB / 远端后端**，可在 Editor PlayMode 按 `vfs_config.xml` 完整联调真实打包产物与热更流程。
-- **Inspector 弱引用**：在脚本中声明 `VFSAssetReference<T>`、`VFSSceneReference` 或 `VFSRawReference`，仅序列化 GUID（不产生场景硬引用），点击右侧选择钮直接从 VFS 目录树挑选，未入库资产支持一键加入 `Default` 磁盘。
+- **Editor 后端切换与构建分析入口**：搜索栏右侧信号图标（`d_SignalReceiver Icon`）默认走 `AssetDatabase` 模拟（零打包开销，且不依赖 `vfs_config.xml`），点击橙色高亮切换为**真实 AB / 远端后端**，可在 Editor PlayMode 按 `vfs_config.xml` 完整联调真实打包产物与热更流程；其右侧工具图标按钮点击直接打开独立的 `VFS 构建与分析` 窗口。
+- **Inspector 弱引用**：在脚本中声明 `VFSAssetReference<T>`、`VFSSceneReference` 或 `VFSRawReference`，仅序列化 GUID（不产生场景硬引用）；右侧选择钮带淡绿色底色便于与原生强引用区分，数组/`List` 元素省略无意义的 GUID 标签；点击字段同时联动 Ping 定位 Project 原资产与已打开的 `VFSBrowser` 目录树节点（含子资产）；未入库资产支持下拉选择当前已有虚拟磁盘加入（同盘已有资产跨 `Asset`/`Raw` 时自动就地升级 `AssetAndRaw`）。
 
-### 2. 构建与分析窗口（`VFS > 构建与分析`）
+### 2. 构建与分析窗口（由 `VFSBrowser` 工具栏入口打开）
 - **构建与部署（Tab 0）**：
   - **构建配置**：同步编辑 `应用版本 (AppVersion)`（即 `PlayerSettings.bundleVersion`）、手动指定 `资源版本 (ResVersion)`（防覆盖同名历史版本），并列提供 **`试算分析`**（显示最近分析时间）与 **`一键构建资源包`**。
   - **差量导出**：按 **`应用`** → **`基准` → `目标`** 实时计算变更包数与体积，一键导出差量文件夹或 `.zip`。
@@ -231,8 +231,8 @@ public class GameBoot : MonoBehaviour
   - **随包状态条**：窗口底部实时显示 `StreamingAssets/Nova/{Platform}/` 当前存放的版本、包完整度（空 / 完整 / 部分随包 / 应用版本不匹配警告），并提供一键 `清空随包` 与 `打开`（与 `vfs_config.xml` 平级隔离，清空/覆盖随包不会误删启动配置文件）。
 - **依赖与分包分析（Tab 1）**：
   - 展示总包数、源总体积、共享包统计、**包分类构成**（点击分类行联动筛选）、**包体积分布**（4 色堆叠柱状图：显式 / 共享 / 场景 / Raw，悬停看明细）、**首包强引用冲突告警**，以及可排序多列表格与包详情检视器（包含资产/内联列表支持按体积、路径、类型排序与类型体积占比筛选，上下游依赖链支持多维排序与一键跳转，大包列表内置视口裁剪虚拟滚动）。
-- **启动配置（Tab 2，快捷菜单 `VFS > 启动配置`）**：
-  - 可视化编辑 `Assets/StreamingAssets/Nova/vfs_config.xml` 中的 6 个启动底层参数（`PlayMode`、`RemoteBaseUrl`、`AppendPlatformAndAppVersion`、`MaxConcurrentDownloads`、`AutoLoadResidentShaders`、`WarmUpShaderVariants`），采用**脏标记 (`*`) + 显式保存按钮**，并内置远端拼接路径样式提示、最终请求 URL 实时预览、内联校验与模式场景说明。
+- **启动配置（Tab 2）**：
+  - 可视化编辑 `Assets/StreamingAssets/Nova/vfs_config.xml` 中的 6 个启动底层参数（`PlayMode`、`RemoteBaseUrl`、`AppendPlatformAndAppVersion`、`MaxConcurrentDownloads`、`AutoLoadResidentShaders`、`WarmUpShaderVariants`），采用**脏标记 (`*`) + 显式保存按钮**，并内置远端拼接路径样式提示、最终请求 URL 实时预览、内联校验与模式场景说明；`Standalone` 模式下仍允许预填并保存远端配置作为冗余备用参数（运行期不发起网络请求），便于现场仅改 `PlayMode` 即可切为联网热更。
   - 运行期动态参数（`LogLoadErrors`、`IdleUnloadDelaySeconds`、`EnableRuntimeMonitor`）不在面板公开，保存时直接按代码默认值输出至 `<Runtime>` 节点。
 
 ---

@@ -14,7 +14,6 @@ namespace Nova.VFS.Editor
     {
         // ==================== 编辑器配置目录（受 SVN 管理） ====================
         public const string ConfigDirectoryAssetPath = "Assets/VFS";
-        public const string DefaultDiskName = "Default";
         /// <summary>SBP 自动生成的 link.xml 同步到 Assets/ 下的默认路径（供 IL2CPP Managed Code Stripping 读取）。</summary>
         public const string GeneratedLinkXmlAssetPath = "Assets/VFS/Generated/link.xml";
 

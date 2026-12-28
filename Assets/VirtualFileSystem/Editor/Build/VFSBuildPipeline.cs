@@ -100,7 +100,7 @@ namespace Nova.VFS.Editor
                 {
                     Debug.LogWarning(
                         $"[VFS] 检测到 {grouping.ExternalStrongRefIssues.Count} 处首包强引用冲突（BuildSettings 场景或 Resources 强引用了 VFS 资产），" +
-                        "可能导致包体冗余或热更失效，请在「VFS/依赖与分包分析」窗口查看明细并改为 VFSAssetReference 弱引用。");
+                        "可能导致包体冗余或热更失效，请在「VFS 构建与分析 > 依赖与分包分析」页签查看明细并改为 VFSAssetReference 弱引用。");
                 }
 
                 if (grouping.Packages.Count == 0)
