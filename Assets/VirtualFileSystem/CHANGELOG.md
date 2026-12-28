@@ -5,6 +5,17 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-28
+
+### Added
+- **超大场景独占纯叶子二次拆分（方案 A+）**：在 `VFSBundleGrouper` 中新增针对大型独立美术场景的独占纯叶子自动拆分策略（`SplitLargeSceneExclusiveLeaves`），解决纯美术场景因内联海量独占贴图/模型导致微调 `.unity` 需重打、重下整包的痛点，且数学上保证零冗余、零造环、卸载生命周期 100% 随所属场景：
+  - **门禁触发**：仅当 `SceneBundle` 的独占内联源体积 `≥ 64 MB` 时触发，中小型场景保持 `1 场景 = 1 包`；
+  - **单轮快照纯叶子剥离**：仅剥离直接依赖为空或仅指向已分配共享包/常驻 Shader 包的纯叶子独占资产，Prefab / 材质 / 动画等非叶子资产继续留在场景主包内；
+  - **三档粒度分流**：单文件 `≥ 16 MB` 按资产 GUID 独立成包（`scene_excl_large_<assetGuid>`）；其余中小纯叶子按 `MD5(sceneGuid)` 隔离作用域后按物理目录聚包（`scene_excl_<sceneHash>_dir_<dirHash>`），其中 `< 2 MB` 碎目录保留场景内联防碎包，`≥ 128 MB` 超重扁平目录自动按 GUID FNV-1a 哈希拆入固定 8 个确定性子桶（`scene_excl_<sceneHash>_dir_<dirHash>_00..07`），增删资源零跳桶；
+  - **脚本级参数配置与日志**：`VFSGroupingOptions` 新增 5 个默认阈值属性（支持通过 `VFSBuildPipeline.SetGroupingOptions` 调整，设 `SceneExclusiveSplitThresholdBytes = 0` 可关闭），`VFSGroupingResult` 与 `VFSBuildPipeline` 构建日志同步输出场景拆包统计。
+- **分析面板场景独占拆包展示与 `.asset` 主资产类型精准归类**：`VFSAnalysisPanel` 新增 `场景独占拆包` 分类筛选、分类统计行（`SceneExcl`）、KPI 拆包统计与 `SceneLarge` / `SceneDir` / `SceneBucket` 标签（4 色体积分布归入 `场景` 分段）；对 `.asset` 后缀文件新增按主资产类型缓存识别，避免序列化 `Texture2D` / `Cubemap` / `Mesh` 资产被误归入「其他」。
+- **自动化测试覆盖**：在 `VFSBundleGrouperTests` 中新增 4 条方案 A+ 边界、零跳桶、双场景同目录零碰撞及关闭开关回归测试，并同步补齐 `VFSManifestAndPathTests` 默认参数断言。
+
 ## [1.2.1] - 2026-12-28
 
 ### Added

@@ -25,8 +25,9 @@ namespace Nova.VFS.Editor
             TinyLeafBucket = 4,
             ExplicitOrMerge = 5,
             Scene = 6,
-            RawFile = 7,
-            ResidentOrCycle = 8
+            SceneExclusive = 7,
+            RawFile = 8,
+            ResidentOrCycle = 9
         }
 
         private enum DetailTab
@@ -231,9 +232,9 @@ namespace Nova.VFS.Editor
             public int SharedCount;
             public ulong SharedBytes;
 
-            public int[] CategoryCounts = new int[9];
-            public ulong[] CategoryBytes = new ulong[9];
-            public string[] CategoryDropdownLabels = new string[9];
+            public int[] CategoryCounts = new int[10];
+            public ulong[] CategoryBytes = new ulong[10];
+            public string[] CategoryDropdownLabels = new string[10];
 
             public SizeBand[] SizeBands;
 
@@ -320,6 +321,7 @@ namespace Nova.VFS.Editor
                 snap.CategoryDropdownLabels[(int)FilterCategory.TinyLeafBucket] = $"TinyLeaf 8桶 ({snap.CategoryCounts[(int)FilterCategory.TinyLeafBucket]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.ExplicitOrMerge] = $"Explicit / Merge ({snap.CategoryCounts[(int)FilterCategory.ExplicitOrMerge]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.Scene] = $"Scene ({snap.CategoryCounts[(int)FilterCategory.Scene]})";
+                snap.CategoryDropdownLabels[(int)FilterCategory.SceneExclusive] = $"场景独占拆包 ({snap.CategoryCounts[(int)FilterCategory.SceneExclusive]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.RawFile] = $"RawFile ({snap.CategoryCounts[(int)FilterCategory.RawFile]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.ResidentOrCycle] = $"常驻 / 环路 ({snap.CategoryCounts[(int)FilterCategory.ResidentOrCycle]})";
 
@@ -366,6 +368,24 @@ namespace Nova.VFS.Editor
                     primaryCat = FilterCategory.ExplicitOrMerge;
                     shortLabel = "Merge";
                     color = isDark ? new Color(0.36f, 0.86f, 0.76f) : new Color(0.08f, 0.52f, 0.45f);
+                }
+                else if (tag.StartsWith("SceneExclLarge:", StringComparison.Ordinal))
+                {
+                    primaryCat = FilterCategory.SceneExclusive;
+                    shortLabel = "SceneLarge";
+                    color = isDark ? new Color(0.42f, 0.84f, 0.94f) : new Color(0.08f, 0.50f, 0.68f);
+                }
+                else if (tag.StartsWith("SceneExclDir:", StringComparison.Ordinal))
+                {
+                    primaryCat = FilterCategory.SceneExclusive;
+                    shortLabel = "SceneDir";
+                    color = isDark ? new Color(0.38f, 0.78f, 0.90f) : new Color(0.10f, 0.46f, 0.64f);
+                }
+                else if (tag.StartsWith("SceneExclBucket:", StringComparison.Ordinal))
+                {
+                    primaryCat = FilterCategory.SceneExclusive;
+                    shortLabel = "SceneBucket";
+                    color = isDark ? new Color(0.46f, 0.74f, 0.92f) : new Color(0.14f, 0.44f, 0.66f);
                 }
                 else
                 {
@@ -431,6 +451,23 @@ namespace Nova.VFS.Editor
                     return parts.Length >= 2 ? $"{parts[parts.Length - 2]}/{parts[parts.Length - 1]}" : dir;
                 }
 
+                if (tag.StartsWith("SceneExclDir:", StringComparison.Ordinal))
+                {
+                    string dir = tag.Substring("SceneExclDir:".Length).TrimEnd('/');
+                    string[] parts = dir.Split('/');
+                    return parts.Length >= 2 ? $"{parts[parts.Length - 2]}/{parts[parts.Length - 1]}" : dir;
+                }
+
+                if (tag.StartsWith("SceneExclBucket:", StringComparison.Ordinal))
+                {
+                    string dir = tag.Substring("SceneExclBucket:".Length).TrimEnd('/');
+                    string[] parts = dir.Split('/');
+                    string shortDir = parts.Length >= 2 ? $"{parts[parts.Length - 2]}/{parts[parts.Length - 1]}" : dir;
+                    int idx = pkg.PackageName.LastIndexOf('_');
+                    string suffix = idx >= 0 ? pkg.PackageName.Substring(idx + 1) : pkg.PackageName;
+                    return $"{shortDir} #{suffix}";
+                }
+
                 if (tag == "SharedTinyLeafBucket")
                 {
                     int idx = pkg.PackageName.LastIndexOf('_');
@@ -475,7 +512,10 @@ namespace Nova.VFS.Editor
                     return EditorGUIUtility.FindTexture("Shader Icon") ?? EditorGUIUtility.FindTexture("d_Shader Icon");
 
                 string tag = pkg.GroupingTag ?? string.Empty;
-                if (tag.StartsWith("FolderMerge:", StringComparison.Ordinal) || tag.StartsWith("SharedDir:", StringComparison.Ordinal))
+                if (tag.StartsWith("FolderMerge:", StringComparison.Ordinal) ||
+                    tag.StartsWith("SharedDir:", StringComparison.Ordinal) ||
+                    tag.StartsWith("SceneExclDir:", StringComparison.Ordinal) ||
+                    tag.StartsWith("SceneExclBucket:", StringComparison.Ordinal))
                     return EditorGUIUtility.FindTexture("d_Folder Icon") ?? EditorGUIUtility.FindTexture("Folder Icon");
 
                 if (pkg.Assets.Count > 0 && !string.IsNullOrEmpty(pkg.Assets[0].UnityAssetPath))
@@ -515,7 +555,8 @@ namespace Nova.VFS.Editor
                 switch (row.PrimaryCategory)
                 {
                     case FilterCategory.ExplicitOrMerge: return 0; // 显式
-                    case FilterCategory.Scene:           return 2; // 场景
+                    case FilterCategory.Scene:
+                    case FilterCategory.SceneExclusive:  return 2; // 场景（含场景独占拆包）
                     case FilterCategory.RawFile:         return 3; // Raw
                     default:                             return 1; // 共享/系统
                 }
@@ -828,8 +869,12 @@ namespace Nova.VFS.Editor
             this.repaintCallback = repaintCallback;
         }
 
+        private static readonly Dictionary<string, AssetTypeGroup> AssetExtTypeCache =
+            new Dictionary<string, AssetTypeGroup>(StringComparer.OrdinalIgnoreCase);
+
         public void SetGroupingResult(VFSGroupingResult result)
         {
+            AssetExtTypeCache.Clear();
             snapshot = result != null ? AnalysisSnapshot.Build(result) : null;
             detailCache = null;
             assetTypeFilter = null;
@@ -1008,6 +1053,11 @@ namespace Nova.VFS.Editor
             DrawKpiItem("显式条目", res.ExplicitAssets.Count.ToString());
             DrawKpiSeparator();
             DrawKpiItem("共享包", $"{snapshot.SharedCount} (叶子桶 {res.TinyLeafBucketedAssetCount} 资产)");
+            if (res.SceneExclusiveSplitPackageCount > 0)
+            {
+                DrawKpiSeparator();
+                DrawKpiItem("场景拆包", $"{res.SceneExclusiveSplitPackageCount} ({res.SceneExclusiveSplitAssetCount} 资产)");
+            }
             DrawKpiSeparator();
             DrawKpiItem("合环 / 破环", $"{res.MergedAssetCycleCount} / {res.BrokenCycleCount}");
 
@@ -1058,6 +1108,7 @@ namespace Nova.VFS.Editor
             EditorGUILayout.LabelField("包分类构成（点击分类行筛选表格）", EditorStyles.miniBoldLabel);
             DrawClickableStatRow("Explicit / Merge", FilterCategory.ExplicitOrMerge);
             DrawClickableStatRow("Scene", FilterCategory.Scene);
+            DrawClickableStatRow("SceneExcl (场景独占拆包)", FilterCategory.SceneExclusive);
             DrawClickableStatRow("RawFile", FilterCategory.RawFile);
             DrawClickableStatRow("SharedLarge (≥2MB)", FilterCategory.SharedLarge);
             DrawClickableStatRow("SharedDir (物理目录)", FilterCategory.SharedDir);
@@ -1110,6 +1161,7 @@ namespace Nova.VFS.Editor
             {
                 FilterCategory.ExplicitOrMerge,
                 FilterCategory.Scene,
+                FilterCategory.SceneExclusive,
                 FilterCategory.RawFile,
                 FilterCategory.SharedLarge,
                 FilterCategory.SharedDir,
@@ -2005,6 +2057,32 @@ namespace Nova.VFS.Editor
             string ext = !string.IsNullOrEmpty(asset.UnityAssetPath) ? Path.GetExtension(asset.UnityAssetPath) : string.Empty;
             if (!string.IsNullOrEmpty(ext) && ExtensionToTypeGroup.TryGetValue(ext, out AssetTypeGroup group))
                 return group;
+
+            // .asset 文件常见包含 Texture2D/Cubemap/Mesh 等原生资源，按主资产类型细分以避免混入「其他」
+            if (string.Equals(ext, ".asset", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(asset.UnityAssetPath))
+            {
+                if (AssetExtTypeCache.TryGetValue(asset.UnityAssetPath, out AssetTypeGroup cached))
+                    return cached;
+
+                AssetTypeGroup resolved = AssetTypeGroup.Other;
+                Type mainType = AssetDatabase.GetMainAssetTypeAtPath(asset.UnityAssetPath);
+                if (mainType != null)
+                {
+                    if (typeof(Texture).IsAssignableFrom(mainType))
+                        resolved = AssetTypeGroup.Texture;
+                    else if (typeof(Mesh).IsAssignableFrom(mainType))
+                        resolved = AssetTypeGroup.Model;
+                    else if (typeof(Material).IsAssignableFrom(mainType))
+                        resolved = AssetTypeGroup.Material;
+                    else if (typeof(AudioClip).IsAssignableFrom(mainType))
+                        resolved = AssetTypeGroup.Audio;
+                    else if (typeof(AnimationClip).IsAssignableFrom(mainType))
+                        resolved = AssetTypeGroup.Animation;
+                }
+
+                AssetExtTypeCache[asset.UnityAssetPath] = resolved;
+                return resolved;
+            }
 
             return AssetTypeGroup.Other;
         }

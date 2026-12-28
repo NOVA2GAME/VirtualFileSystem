@@ -100,6 +100,31 @@ namespace Nova.VFS.Editor
         public ulong LargeSharedAssetThresholdBytes { get; set; } = 2UL * 1024UL * 1024UL;
         public ulong TinyLeafBucketThresholdBytes { get; set; } = 512UL * 1024UL;
         public int TinyLeafBucketCount { get; set; } = 8;
+
+        /// <summary>
+        /// 触发超大场景独占纯叶子二次拆分的场景独占内联源体积阈值（默认 64MB；设为 0 关闭二次拆分）。
+        /// </summary>
+        public ulong SceneExclusiveSplitThresholdBytes { get; set; } = 64UL * 1024UL * 1024UL;
+
+        /// <summary>
+        /// 超大场景内单个独占纯叶子资产独立成包的源体积阈值（默认 16MB；设为 0 不单独抽离大单文件）。
+        /// </summary>
+        public ulong SceneExclusiveLargeAssetThresholdBytes { get; set; } = 16UL * 1024UL * 1024UL;
+
+        /// <summary>
+        /// 超大场景内按物理目录聚包时的最小目录总重下限（默认 2MB；低于此值的碎目录保留场景内联防碎包）。
+        /// </summary>
+        public ulong SceneExclusiveMinDirBytes { get; set; } = 2UL * 1024UL * 1024UL;
+
+        /// <summary>
+        /// 超大场景内单个物理目录总重上限（默认 128MB；达到此值的超重目录自动按 GUID 确定性拆入固定子桶防巨型目录包）。
+        /// </summary>
+        public ulong SceneExclusiveMaxDirBytes { get; set; } = 128UL * 1024UL * 1024UL;
+
+        /// <summary>
+        /// 超重独占物理目录拆分时的固定确定性子桶数量（默认 8 桶；≤ 1 时不分子桶）。
+        /// </summary>
+        public int SceneExclusiveLargeDirBucketCount { get; set; } = 8;
     }
 
     public sealed class PlannedPackage
@@ -141,5 +166,7 @@ namespace Nova.VFS.Editor
         public int BrokenCycleCount { get; set; }
         public int MergedAssetCycleCount { get; set; }
         public int TinyLeafBucketedAssetCount { get; set; }
+        public int SceneExclusiveSplitPackageCount { get; set; }
+        public int SceneExclusiveSplitAssetCount { get; set; }
     }
 }

@@ -15,7 +15,10 @@ namespace Nova.VFS.Editor
     ///    - ≥ 2MB：按 GUID 自动独立成包；
     ///    - 其余按自身 Unity 物理目录聚合（不跨目录猜测父级，杜绝跨模块大依赖污染）；
     ///    - &lt; 512KB 且无对外普通依赖的“纯叶子小共享资产”，按自身 GUID 的 FNV-1a 确定性哈希分入 8 个固定桶；
-    /// 7. 包级假环：强制 DAG 环检测，优先拆出引发回边的最大肇事资产，保证 100% 无环。
+    /// 7. 超大场景独占纯叶子二次拆分（方案 A+，仅当场景独占内联 ≥ 64MB 时触发，数学上 0 冗余、0 造环）：
+    ///    - 纯叶子单文件 ≥ 16MB：按 GUID 独立成包；
+    ///    - 其余纯叶子限定在当前场景作用域内按物理目录聚包：&lt; 2MB 碎目录继续内联，≥ 128MB 超重目录按 GUID 确定性哈希拆入固定 8 桶；
+    /// 8. 包级假环：强制 DAG 环检测，优先拆出引发回边的最大肇事资产，保证 100% 无环。
     /// </summary>
     public static class VFSBundleGrouper
     {
@@ -226,6 +229,18 @@ namespace Nova.VFS.Editor
                 }
             }
 
+            // 4d. 超大场景独占纯叶子二次拆分（方案 A+）：
+            //     仅针对独占内联源体积 >= 64MB 的 SceneBundle，剥离其纯叶子独占资产（不依赖其他未分配独占资产），
+            //     保证 0 冗余、0 造环、卸载生命周期 100% 随所属场景。
+            SplitLargeSceneExclusiveLeaves(
+                packageByName,
+                assetGraph,
+                assetToPackage,
+                options,
+                GetOrCreatePackage,
+                AssignAsset,
+                result);
+
             // 5. 构建包级依赖图并执行基于 SCC 原子单元的 DAG 拓扑环检测与自动破环（终态强制校验无环）
             RebuildPackageDependencies(packageByName, assetGraph, assetToPackage);
             result.BrokenCycleCount = BreakDependencyCycles(packageByName, assetGraph, assetToPackage, sccByAssetGuid);
@@ -271,6 +286,203 @@ namespace Nova.VFS.Editor
             }
 
             return result;
+        }
+
+        private static void SplitLargeSceneExclusiveLeaves(
+            Dictionary<string, PlannedPackage> packageByName,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage,
+            VFSGroupingOptions options,
+            Func<string, VFSPackageType, string, bool, PlannedPackage> getOrCreatePackage,
+            Action<VFSBuildAssetNode, PlannedPackage> assignAsset,
+            VFSGroupingResult result)
+        {
+            if (options.SceneExclusiveSplitThresholdBytes == 0)
+                return;
+
+            var scenePackages = new List<PlannedPackage>();
+            foreach (PlannedPackage pkg in packageByName.Values)
+            {
+                if (pkg.PackageType == VFSPackageType.SceneBundle && pkg.Assets.Count > 0)
+                    scenePackages.Add(pkg);
+            }
+            scenePackages.Sort((a, b) => string.Compare(a.PackageName, b.PackageName, StringComparison.OrdinalIgnoreCase));
+
+            var createdPackageNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int s = 0; s < scenePackages.Count; s++)
+            {
+                PlannedPackage scenePkg = scenePackages[s];
+                List<VFSBuildAssetNode> exclusiveNodes = CollectSceneExclusiveNodes(scenePkg, graph, assetToPackage);
+                if (exclusiveNodes.Count == 0)
+                    continue;
+
+                ulong totalExclusiveBytes = 0UL;
+                for (int i = 0; i < exclusiveNodes.Count; i++)
+                    totalExclusiveBytes += exclusiveNodes[i].FileSizeBytes;
+
+                if (totalExclusiveBytes < options.SceneExclusiveSplitThresholdBytes)
+                    continue;
+
+                // 仅筛选单轮快照下的“纯叶子独占资产”（其直接依赖全部已归属外部包或为空，不依赖场景内其他未分配资产）
+                var pureLeaves = new List<VFSBuildAssetNode>();
+                for (int i = 0; i < exclusiveNodes.Count; i++)
+                {
+                    VFSBuildAssetNode candidate = exclusiveNodes[i];
+                    if (IsPureExclusiveLeaf(candidate, graph, assetToPackage))
+                        pureLeaves.Add(candidate);
+                }
+
+                if (pureLeaves.Count == 0)
+                    continue;
+
+                pureLeaves.Sort((a, b) => string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase));
+
+                VFSBuildAssetNode primaryScene = scenePkg.Assets[0];
+                string sceneGuidLower = primaryScene.Guid.ToLowerInvariant();
+                string sceneHash = VFSUtility.ComputeMd5Hex(sceneGuidLower).Substring(0, 8);
+                string sceneDisplayName = System.IO.Path.GetFileNameWithoutExtension(primaryScene.UnityAssetPath);
+
+                // 1. 超大独占纯叶子（>= 16MB）：按 GUID 独立成包
+                var dirGroups = new Dictionary<string, List<VFSBuildAssetNode>>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < pureLeaves.Count; i++)
+                {
+                    VFSBuildAssetNode leaf = pureLeaves[i];
+                    if (options.SceneExclusiveLargeAssetThresholdBytes > 0 &&
+                        leaf.FileSizeBytes >= options.SceneExclusiveLargeAssetThresholdBytes)
+                    {
+                        string largePkgName = $"scene_excl_large_{leaf.Guid.ToLowerInvariant()}";
+                        PlannedPackage largePkg = getOrCreatePackage(
+                            largePkgName,
+                            VFSPackageType.AssetBundle,
+                            $"SceneExclLarge:{sceneDisplayName}",
+                            false);
+                        assignAsset(leaf, largePkg);
+                        createdPackageNames.Add(largePkg.PackageName);
+                        result.SceneExclusiveSplitAssetCount++;
+                        continue;
+                    }
+
+                    if (!dirGroups.TryGetValue(leaf.PhysicalDirectory, out List<VFSBuildAssetNode> list))
+                    {
+                        list = new List<VFSBuildAssetNode>();
+                        dirGroups.Add(leaf.PhysicalDirectory, list);
+                    }
+                    list.Add(leaf);
+                }
+
+                // 2. 其余中小独占纯叶子：限定当前场景内按物理目录聚包（< MinDir 留内联，>= MaxDir 拆固定子桶）
+                int subBucketCount = options.SceneExclusiveLargeDirBucketCount;
+                foreach (KeyValuePair<string, List<VFSBuildAssetNode>> kvp in dirGroups.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    List<VFSBuildAssetNode> dirAssets = kvp.Value;
+                    if (dirAssets.Count == 0)
+                        continue;
+
+                    ulong dirBytes = 0UL;
+                    for (int i = 0; i < dirAssets.Count; i++)
+                        dirBytes += dirAssets[i].FileSizeBytes;
+
+                    if (options.SceneExclusiveMinDirBytes > 0 && dirBytes < options.SceneExclusiveMinDirBytes)
+                        continue;
+
+                    string dirHash = VFSUtility.ComputeMd5Hex(kvp.Key.ToLowerInvariant()).Substring(0, 12);
+                    bool splitIntoSubBuckets =
+                        options.SceneExclusiveMaxDirBytes > 0 &&
+                        dirBytes >= options.SceneExclusiveMaxDirBytes &&
+                        subBucketCount > 1;
+
+                    if (splitIntoSubBuckets)
+                    {
+                        for (int i = 0; i < dirAssets.Count; i++)
+                        {
+                            VFSBuildAssetNode leaf = dirAssets[i];
+                            uint bucketIdx = VFSUtility.ComputeFnv1a32(leaf.Guid.ToLowerInvariant()) % (uint)subBucketCount;
+                            string bucketPkgName = $"scene_excl_{sceneHash}_dir_{dirHash}_{bucketIdx:D2}";
+                            PlannedPackage bucketPkg = getOrCreatePackage(
+                                bucketPkgName,
+                                VFSPackageType.AssetBundle,
+                                $"SceneExclBucket:{kvp.Key}",
+                                false);
+                            assignAsset(leaf, bucketPkg);
+                            createdPackageNames.Add(bucketPkg.PackageName);
+                            result.SceneExclusiveSplitAssetCount++;
+                        }
+                    }
+                    else
+                    {
+                        string dirPkgName = $"scene_excl_{sceneHash}_dir_{dirHash}";
+                        PlannedPackage dirPkg = getOrCreatePackage(
+                            dirPkgName,
+                            VFSPackageType.AssetBundle,
+                            $"SceneExclDir:{kvp.Key}",
+                            false);
+                        for (int i = 0; i < dirAssets.Count; i++)
+                        {
+                            assignAsset(dirAssets[i], dirPkg);
+                            result.SceneExclusiveSplitAssetCount++;
+                        }
+                        createdPackageNames.Add(dirPkg.PackageName);
+                    }
+                }
+            }
+
+            result.SceneExclusiveSplitPackageCount = createdPackageNames.Count;
+        }
+
+        private static List<VFSBuildAssetNode> CollectSceneExclusiveNodes(
+            PlannedPackage scenePkg,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            var exclusive = new List<VFSBuildAssetNode>();
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var stack = new Stack<VFSBuildAssetNode>();
+
+            for (int i = 0; i < scenePkg.Assets.Count; i++)
+            {
+                visited.Add(scenePkg.Assets[i].Guid);
+                stack.Push(scenePkg.Assets[i]);
+            }
+
+            while (stack.Count > 0)
+            {
+                VFSBuildAssetNode current = stack.Pop();
+                foreach (string depGuid in current.DirectDependencies)
+                {
+                    if (!visited.Add(depGuid))
+                        continue;
+                    if (assetToPackage.ContainsKey(depGuid))
+                        continue;
+                    if (!graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                        continue;
+                    if (depNode.Category == VFSBuildAssetCategory.CustomShader ||
+                        depNode.Category == VFSBuildAssetCategory.RawFile)
+                        continue;
+
+                    exclusive.Add(depNode);
+                    stack.Push(depNode);
+                }
+            }
+
+            return exclusive;
+        }
+
+        private static bool IsPureExclusiveLeaf(
+            VFSBuildAssetNode node,
+            IReadOnlyDictionary<string, VFSBuildAssetNode> graph,
+            Dictionary<string, PlannedPackage> assetToPackage)
+        {
+            foreach (string depGuid in node.DirectDependencies)
+            {
+                if (!graph.TryGetValue(depGuid, out VFSBuildAssetNode depNode))
+                    continue;
+                if (depNode.Category == VFSBuildAssetCategory.RawFile)
+                    continue;
+                if (!assetToPackage.ContainsKey(depGuid))
+                    return false;
+            }
+            return true;
         }
 
         private static void CollectImplicitReferrersDfs(

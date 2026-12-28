@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.2.1-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.3.0-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -65,7 +65,7 @@
 ## 核心特性
 
 - **傻瓜式虚拟目录树配置**：通过 `VFSBrowser` 拖拽资产或挂载物理目录（自动同步增删改移），每个虚拟磁盘独立保存为极简扁平 XML（仅存 `Guid`），支持多路径映射同一资产（零冗余打包）、子资产展开预览与单文件三态 `RawMode`（`Asset` / `RawOnly` / `Asset + Raw`）。
-- **零配置自动分包与依赖分析**：基于 `Scriptable Build Pipeline (SBP)` 自动区分 `AssetBundle` / `SceneBundle` / `RawFile`；默认 `2MB` 共享大包独立、`512KB` 纯叶子 8 桶确定性哈希（支持通过 `VFSBuildPipeline.SetGroupingOptions` 调整参数）、Tarjan 资产真环合并、SCC 原子级 Bundle 破环与终态 DAG 强校验、内置/自定义 Shader 与 MonoScript 常驻分离、SBP `link.xml` 自动同步至 `Assets/VFS/Generated/link.xml`，以及首包强引用审计。
+- **零配置自动分包与依赖分析**：基于 `Scriptable Build Pipeline (SBP)` 自动区分 `AssetBundle` / `SceneBundle` / `RawFile`；默认 `2MB` 共享大包独立、`512KB` 纯叶子 8 桶确定性哈希、**超大场景（独占内联 `≥64MB`）纯叶子自动二次拆分（`≥16MB` 单文件独立 / 场景内物理目录聚包 / `≥128MB` 超重目录拆 8 桶 / `<2MB` 碎目录留内联，零冗余零造环）**（支持通过 `VFSBuildPipeline.SetGroupingOptions` 调整参数）、Tarjan 资产真环合并、SCC 原子级 Bundle 破环与终态 DAG 强校验、内置/自定义 Shader 与 MonoScript 常驻分离、SBP `link.xml` 自动同步至 `Assets/VFS/Generated/link.xml`，以及首包强引用审计。
 - **全链路同构的业务自主版本控制**：构建仓库、远端 HTTP、随包目录（`StreamingAssets`）、持久化目录（`AssetFiles`）与导出包采用 **100% 同一套目录结构**（`version.txt + Manifest/<ResVersion>/ + Packages/*.pkg`）；支持跨全应用版本历史排序、全量/差量文件夹与 `.zip` 导出、删除版本 Fail-Closed 孤儿 `.pkg` 回收，以及修改 `version.txt` 秒级前进/回退。
 - **配置化无参启动，一份产物三模式自由切换**：业务层唯一公开初始化入口 `VirtualFileSystem.InitAsync(...)`，彻底解耦构建产物与启动策略；真实后端自动从 `StreamingAssets/Nova/vfs_config.xml` 读取 `Standalone`（纯离线）、`WeakOnline`（启动全量热更落盘并更新 `version.txt` + 运行期离线）或 `Online`（强一致 + 预下载 / 边玩边下，不覆写离线 `version.txt`），支持交付包免重出包现场改配置应急热更与幂等初始化；初始化绝不擅自删除本地旧包，清理时机完全交由业务掌控。
 - **现代异步 API 与自适应断点续传**：基于 `UniTask` 实现同步/异步句柄编译期彻底分离、同帧同步接管在途异步加载、预制体手动/托管双路径（激活态原生误克隆自愈并输出告警）、原生 `AllowSceneActivation` 场景加载与 `sceneUnloaded` 自动回收、空闲零引用包内置自动卸载（`IdleUnloadDelaySeconds`）；HTTP 下载默认 206 Range 分块续传，遇非 Range 服务端 `200` 大包即刻中止内存探测并降级低内存流式写盘，具备策略 X 跨上游共享包保护、暂停时长扣减速率与 Windows 杀毒软件短暂锁文件重试。
@@ -144,10 +144,10 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 
 ```text
 # GitHub
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0
 
 # Gitee 镜像
-https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -157,7 +157,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0"
   }
 }
 ```
@@ -167,7 +167,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1"
+    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.3.0"
   }
 }
 ```

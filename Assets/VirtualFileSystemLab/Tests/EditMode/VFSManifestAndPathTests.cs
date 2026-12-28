@@ -484,6 +484,11 @@ namespace Nova.VFS.Tests.EditMode
                 Assert.AreEqual(2UL * 1024UL * 1024UL, reset.LargeSharedAssetThresholdBytes);
                 Assert.AreEqual(512UL * 1024UL, reset.TinyLeafBucketThresholdBytes);
                 Assert.AreEqual(8, reset.TinyLeafBucketCount);
+                Assert.AreEqual(64UL * 1024UL * 1024UL, reset.SceneExclusiveSplitThresholdBytes);
+                Assert.AreEqual(16UL * 1024UL * 1024UL, reset.SceneExclusiveLargeAssetThresholdBytes);
+                Assert.AreEqual(2UL * 1024UL * 1024UL, reset.SceneExclusiveMinDirBytes);
+                Assert.AreEqual(128UL * 1024UL * 1024UL, reset.SceneExclusiveMaxDirBytes);
+                Assert.AreEqual(8, reset.SceneExclusiveLargeDirBucketCount);
             }
             finally
             {

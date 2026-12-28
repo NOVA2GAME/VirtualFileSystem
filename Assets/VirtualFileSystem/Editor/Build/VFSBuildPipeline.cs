@@ -267,6 +267,7 @@ namespace Nova.VFS.Editor
                     $"[VFS] 构建成功 ({(report.UsedSbp ? "SBP" : "Builtin")}) | 应用版本={manifest.AppVersion} | 资源版本={manifest.Version} | " +
                     $"包数={manifest.Packages.Count} | 显式资源={manifest.Assets.Count} | " +
                     $"总大小={VFSUtility.FormatBytes(manifest.ComputeTotalPackageSize())} | 最大包={largestDesc} | " +
+                    $"场景拆包={grouping.SceneExclusiveSplitPackageCount}({grouping.SceneExclusiveSplitAssetCount}资产) | " +
                     $"叶子分桶={grouping.TinyLeafBucketedAssetCount} | 互引合包={grouping.MergedAssetCycleCount} | 破环={grouping.BrokenCycleCount} | " +
                     $"耗时={report.ElapsedSeconds:F2}s");
             }

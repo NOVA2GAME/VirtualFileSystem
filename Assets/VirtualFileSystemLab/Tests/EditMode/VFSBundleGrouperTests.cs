@@ -517,6 +517,188 @@ namespace Nova.VFS.Tests.EditMode
             CollectionAssert.AreEqual(folderForward, folderReverse, "合并包内部资产顺序必须与输入字典顺序无关。");
         }
 
+        [Test]
+        public void LargeSceneExclusiveLeaves_BelowSplitThreshold_StaysFullyInlined()
+        {
+            const ulong Mb = 1024UL * 1024UL;
+            var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+
+            var scene = AddExplicit(graph, "g_scene_small", "Assets/Scenes/Small.unity", VFSBuildAssetCategory.Scene, 4 * Mb, "Scenes/Small");
+            var t1 = AddNode(graph, "g_t1", "Assets/Art/Tex/T1.png", VFSBuildAssetCategory.Asset, 32 * Mb);
+            var t2 = AddNode(graph, "g_t2", "Assets/Art/Tex/T2.png", VFSBuildAssetCategory.Asset, 32 * Mb - 1);
+            scene.DirectDependencies.Add(t1.Guid);
+            scene.DirectDependencies.Add(t2.Guid);
+
+            VFSGroupingResult plan = VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions());
+
+            Assert.AreEqual(0, plan.SceneExclusiveSplitPackageCount, "独占内联总重 64MB-1 未达 64MB 阈值时不应触发二次拆分。");
+            Assert.AreEqual(0, plan.SceneExclusiveSplitAssetCount);
+            Assert.AreEqual(1, plan.Packages.Count);
+            Assert.AreEqual(2, plan.Packages[0].InlinedImplicitAssets.Count);
+        }
+
+        [Test]
+        public void LargeSceneExclusiveLeaves_SchemeAPlus_SplitsLargeSingle_Dir_LargeDirBuckets_AndKeepsTinyAndNonLeavesInlined()
+        {
+            const ulong Mb = 1024UL * 1024UL;
+
+            VFSGroupingResult BuildScenePlan(bool includeExtraFlatFile)
+            {
+                var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+
+                var shader = AddNode(graph, "g_custom_shd", "Assets/Shaders/Env.shader", VFSBuildAssetCategory.CustomShader, 4096);
+                var scene = AddExplicit(graph, "g_scene_env", "Assets/Scenes/Level1_Env.unity", VFSBuildAssetCategory.Scene, 4 * Mb, "Scenes/Level1_Env");
+
+                // 1. 超大独占纯叶子（>= 16MB）：独立成包（含依赖常驻 Shader 的纯叶子模型也应视为纯叶子）
+                var giantTex1 = AddNode(graph, "g_giant_sky", "Assets/Art/Sky/Skybox.asset", VFSBuildAssetCategory.Asset, 42 * Mb);
+                var giantTex2 = AddNode(graph, "g_giant_exact16", "Assets/Art/Sky/Exact16.png", VFSBuildAssetCategory.Asset, 16 * Mb);
+                var giantLeafWithResidentDep = AddNode(graph, "g_giant_mesh", "Assets/Art/Hero/Statue.fbx", VFSBuildAssetCategory.Asset, 20 * Mb);
+                giantLeafWithResidentDep.DirectDependencies.Add(shader.Guid);
+
+                // 2. 正常物理目录（[2MB, 128MB)）：Shipyard 目录下 2 张中图共 20MB -> 1 个场景目录包
+                var ship1 = AddNode(graph, "g_ship_1", "Assets/Art/Shipyard/Hull_D.png", VFSBuildAssetCategory.Asset, 10 * Mb);
+                var ship2 = AddNode(graph, "g_ship_2", "Assets/Art/Shipyard/Hull_N.png", VFSBuildAssetCategory.Asset, 10 * Mb);
+
+                // 3. 超重扁平目录（>= 128MB）：FlatMega 下 16 张 10MB 图共 160MB -> 按 GUID 固定拆入最多 8 个子桶
+                var flatNodes = new List<VFSBuildAssetNode>();
+                int flatCount = includeExtraFlatFile ? 17 : 16;
+                for (int i = 0; i < flatCount; i++)
+                {
+                    VFSBuildAssetNode f = AddNode(graph, $"g_flat_{i:D2}", $"Assets/Art/FlatMega/Tex_{i:D2}.png", VFSBuildAssetCategory.Asset, 10 * Mb);
+                    flatNodes.Add(f);
+                    scene.DirectDependencies.Add(f.Guid);
+                }
+
+                // 4. 极碎目录（< 2MB）：TinyProps 下 2 张小图共 2MB-1 -> 保留场景内联
+                var tiny1 = AddNode(graph, "g_tiny_1", "Assets/Art/TinyProps/Decal1.png", VFSBuildAssetCategory.Asset, 1 * Mb);
+                var tiny2 = AddNode(graph, "g_tiny_2", "Assets/Art/TinyProps/Decal2.png", VFSBuildAssetCategory.Asset, 1 * Mb - 1);
+
+                // 5. 非叶子独占资产（即使自身超过 16MB，因依赖未分配独占材质/贴图，绝不能拆出以防双份冗余）
+                var exclMat = AddNode(graph, "g_excl_mat", "Assets/Art/Mats/Ship.mat", VFSBuildAssetCategory.Asset, 4096);
+                exclMat.DirectDependencies.Add(ship1.Guid);
+                exclMat.DirectDependencies.Add(shader.Guid);
+                var exclPrefab = AddNode(graph, "g_excl_prefab", "Assets/Art/Prefabs/ShipRoot.prefab", VFSBuildAssetCategory.Asset, 18 * Mb);
+                exclPrefab.DirectDependencies.Add(exclMat.Guid);
+
+                foreach (string dep in new[]
+                {
+                    giantTex1.Guid, giantTex2.Guid, giantLeafWithResidentDep.Guid,
+                    ship1.Guid, ship2.Guid, tiny1.Guid, tiny2.Guid, exclPrefab.Guid
+                })
+                {
+                    scene.DirectDependencies.Add(dep);
+                }
+
+                return VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions());
+            }
+
+            VFSGroupingResult plan1 = BuildScenePlan(includeExtraFlatFile: false);
+            VFSGroupingResult plan2 = BuildScenePlan(includeExtraFlatFile: true);
+
+            Assert.IsFalse(HasAnyCycle(plan1.Packages), "场景二次拆分后必须构成严格无环 DAG。");
+            Assert.IsFalse(HasAnyCycle(plan2.Packages));
+
+            // 校验超大单文件独立成包
+            PlannedPackage giantSkyPkg = plan1.Packages.First(p => p.Assets.Any(a => a.Guid == "g_giant_sky"));
+            PlannedPackage giantExactPkg = plan1.Packages.First(p => p.Assets.Any(a => a.Guid == "g_giant_exact16"));
+            PlannedPackage giantMeshPkg = plan1.Packages.First(p => p.Assets.Any(a => a.Guid == "g_giant_mesh"));
+            Assert.AreEqual("scene_excl_large_g_giant_sky", giantSkyPkg.PackageName);
+            Assert.AreEqual("SceneExclLarge:Level1_Env", giantSkyPkg.GroupingTag);
+            Assert.AreEqual("scene_excl_large_g_giant_exact16", giantExactPkg.PackageName);
+            Assert.AreEqual("scene_excl_large_g_giant_mesh", giantMeshPkg.PackageName);
+            Assert.IsTrue(giantMeshPkg.DirectDependencies.Contains(VFSManifest.CustomShadersPackageName));
+
+            // 校验中等物理目录聚为 1 包
+            PlannedPackage shipPkg1 = plan1.Packages.First(p => p.Assets.Any(a => a.Guid == "g_ship_1"));
+            PlannedPackage shipPkg2 = plan1.Packages.First(p => p.Assets.Any(a => a.Guid == "g_ship_2"));
+            Assert.AreSame(shipPkg1, shipPkg2);
+            Assert.AreEqual("SceneExclDir:Assets/Art/Shipyard", shipPkg1.GroupingTag);
+
+            // 校验超重扁平目录拆为 <= 8 个确定性子桶，且新增文件后既有文件零跳桶
+            List<PlannedPackage> flatBuckets1 = plan1.Packages
+                .Where(p => p.GroupingTag == "SceneExclBucket:Assets/Art/FlatMega")
+                .ToList();
+            Assert.GreaterOrEqual(flatBuckets1.Count, 2, "160MB 超重目录应拆入多个子桶。");
+            Assert.LessOrEqual(flatBuckets1.Count, 8, "超重目录子桶数不得超过默认上限 8。");
+            for (int i = 0; i < 16; i++)
+            {
+                string guid = $"g_flat_{i:D2}";
+                string pkgBefore = plan1.Packages.First(p => p.Assets.Any(a => a.Guid == guid)).PackageName;
+                string pkgAfter = plan2.Packages.First(p => p.Assets.Any(a => a.Guid == guid)).PackageName;
+                Assert.AreEqual(pkgBefore, pkgAfter, $"超重目录新增文件后，既有资产 {guid} 不得跳桶。");
+            }
+
+            // 校验碎目录与非叶子资产继续内联在场景包内，场景主包大幅瘦身
+            PlannedPackage scenePkg = plan1.Packages.First(p => p.PackageType == VFSPackageType.SceneBundle);
+            Assert.IsTrue(scenePkg.InlinedImplicitAssets.Any(a => a.Guid == "g_tiny_1"));
+            Assert.IsTrue(scenePkg.InlinedImplicitAssets.Any(a => a.Guid == "g_tiny_2"));
+            Assert.IsTrue(scenePkg.InlinedImplicitAssets.Any(a => a.Guid == "g_excl_mat"));
+            Assert.IsTrue(scenePkg.InlinedImplicitAssets.Any(a => a.Guid == "g_excl_prefab"));
+            Assert.IsTrue(scenePkg.DirectDependencies.Contains(giantSkyPkg.PackageName));
+            Assert.IsTrue(scenePkg.DirectDependencies.Contains(shipPkg1.PackageName));
+            Assert.Greater(plan1.SceneExclusiveSplitPackageCount, 4);
+            Assert.AreEqual(3 + 2 + 16, plan1.SceneExclusiveSplitAssetCount);
+        }
+
+        [Test]
+        public void LargeSceneExclusiveLeaves_TwoScenesWithSamePhysicalDirAndSimilarGuidPrefix_NeverCollide()
+        {
+            const ulong Mb = 1024UL * 1024UL;
+            var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+
+            // 两个场景故意共用相同前 8 位 GUID 前缀 "g_scene_"，且各自独占同一物理目录 Assets/Art/SharedFolder 下的不同贴图
+            var s1 = AddExplicit(graph, "g_scene_001", "Assets/Scenes/S1.unity", VFSBuildAssetCategory.Scene, 2 * Mb, "Scenes/S1");
+            var s2 = AddExplicit(graph, "g_scene_002", "Assets/Scenes/S2.unity", VFSBuildAssetCategory.Scene, 2 * Mb, "Scenes/S2");
+
+            var s1Big = AddNode(graph, "g_s1_big", "Assets/Art/Big/S1Big.png", VFSBuildAssetCategory.Asset, 70 * Mb);
+            var s2Big = AddNode(graph, "g_s2_big", "Assets/Art/Big/S2Big.png", VFSBuildAssetCategory.Asset, 70 * Mb);
+            var s1Mid = AddNode(graph, "g_s1_mid", "Assets/Art/SharedFolder/S1Mid.png", VFSBuildAssetCategory.Asset, 5 * Mb);
+            var s2Mid = AddNode(graph, "g_s2_mid", "Assets/Art/SharedFolder/S2Mid.png", VFSBuildAssetCategory.Asset, 5 * Mb);
+            var commonTex = AddNode(graph, "g_common_tex", "Assets/Art/SharedFolder/Common.png", VFSBuildAssetCategory.Asset, 5 * Mb);
+
+            s1.DirectDependencies.Add(s1Big.Guid);
+            s1.DirectDependencies.Add(s1Mid.Guid);
+            s1.DirectDependencies.Add(commonTex.Guid);
+
+            s2.DirectDependencies.Add(s2Big.Guid);
+            s2.DirectDependencies.Add(s2Mid.Guid);
+            s2.DirectDependencies.Add(commonTex.Guid);
+
+            VFSGroupingResult plan = VFSBundleGrouper.BuildPlan(graph, new VFSGroupingOptions());
+
+            PlannedPackage s1MidPkg = plan.Packages.First(p => p.Assets.Any(a => a.Guid == s1Mid.Guid));
+            PlannedPackage s2MidPkg = plan.Packages.First(p => p.Assets.Any(a => a.Guid == s2Mid.Guid));
+            PlannedPackage commonPkg = plan.Packages.First(p => p.Assets.Any(a => a.Guid == commonTex.Guid));
+
+            Assert.AreNotEqual(s1MidPkg.PackageName, s2MidPkg.PackageName, "两场景各自独占的同目录资产必须按场景哈希隔离，绝不能合入同包。");
+            Assert.AreEqual("SharedLarge", commonPkg.GroupingTag, "被两个场景共同引用的 5MB 资产应走共享大包规则而非场景独占拆包。");
+
+            PlannedPackage s1Pkg = plan.Packages.First(p => p.PackageName == "scene_g_scene_001");
+            PlannedPackage s2Pkg = plan.Packages.First(p => p.PackageName == "scene_g_scene_002");
+            Assert.IsTrue(s1Pkg.DirectDependencies.Contains(s1MidPkg.PackageName));
+            Assert.IsFalse(s1Pkg.DirectDependencies.Contains(s2MidPkg.PackageName));
+            Assert.IsTrue(s2Pkg.DirectDependencies.Contains(s2MidPkg.PackageName));
+            Assert.IsFalse(s2Pkg.DirectDependencies.Contains(s1MidPkg.PackageName));
+        }
+
+        [Test]
+        public void LargeSceneExclusiveLeaves_CanBeDisabledByZeroThreshold()
+        {
+            const ulong Mb = 1024UL * 1024UL;
+            var graph = new Dictionary<string, VFSBuildAssetNode>(StringComparer.OrdinalIgnoreCase);
+
+            var scene = AddExplicit(graph, "g_scene_huge", "Assets/Scenes/Huge.unity", VFSBuildAssetCategory.Scene, 4 * Mb, "Scenes/Huge");
+            var bigTex = AddNode(graph, "g_huge_tex", "Assets/Art/Huge.png", VFSBuildAssetCategory.Asset, 200 * Mb);
+            scene.DirectDependencies.Add(bigTex.Guid);
+
+            var options = new VFSGroupingOptions { SceneExclusiveSplitThresholdBytes = 0 };
+            VFSGroupingResult plan = VFSBundleGrouper.BuildPlan(graph, options);
+
+            Assert.AreEqual(0, plan.SceneExclusiveSplitPackageCount);
+            Assert.AreEqual(1, plan.Packages.Count);
+            Assert.AreEqual(1, plan.Packages[0].InlinedImplicitAssets.Count);
+        }
+
         private static VFSBuildAssetNode AddNode(
             Dictionary<string, VFSBuildAssetNode> graph,
             string guid,
