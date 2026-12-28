@@ -5,6 +5,20 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-28
+
+### Added
+- **依赖与分包分析面板详情检视器增强（`VFSAnalysisPanel`）**：
+  - 「包含资产（含内联）」页签新增排序切换（默认 `体积 ↓`，支持 `体积 ↓` / `体积 ↑` / `路径 A-Z` / `类型+体积 ↓`），并新增按总体积降序排列的资产类型构成筛选条（涵盖 `贴图` / `模型` / `材质` / `预制体` / `动画` / `音频` / `场景` / `Shader` / `视频` / `其他`，支持点击单类型筛选、悬停查看主/内联占比明细及窄窗 `+N ▾` 折叠），分组头同步显示筛选后数量与总源体积，资产行补齐类型标签；
+  - 「直接依赖 / 被谁依赖」页签新增排序切换（默认 `体积 ↓`，支持 `体积 ↓` / `体积 ↑` / `名称 A-Z` / `分组+体积 ↓`）；
+  - 详情面板引入缓存排序（`DetailViewCache`）与滚动视口裁剪虚拟绘制，大幅提升数千级内联资产大包的浏览流畅度。
+
+### Fixed
+- **修复 VFS 目录树删除或变更后 Inspector 弱引用未及时提示未入库的问题**：
+  - `VFSDiskStore.LoadAll()` 重建目录树后自动同步通知所有已打开的 `VFSBrowser` 切换到新 `Root`，`VFSTreeView` 暴露 `ModelRoot` 供 `VFSBrowser` 显式保存，且 `VFSDiskStore.SaveAll()` 同步更新 `cachedRoot`，根治外部重载后树引用分裂导致删除未落盘与索引未更新的问题；
+  - `VFSDiskStore` 与 `VFSAssetSyncPostprocessor` 在目录树变更或同步完成后统一调用 `InternalEditorUtility.RepaintAllViews()`，确保 Inspector 中所有 `VFSAssetReferenceDrawer` 实时重绘并展开/收起「尚未加入 VFS / 尚未以 Raw 加入 VFS」提示条；
+  - 新增 EditMode 回归用例 `DiskStore_LoadAll_SynchronizesOpenVfsBrowserRoot`。
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

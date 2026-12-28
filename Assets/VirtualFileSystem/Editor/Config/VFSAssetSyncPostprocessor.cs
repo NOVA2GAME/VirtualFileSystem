@@ -73,6 +73,7 @@ namespace Nova.VFS.Editor
                 if (VFSDiskStore.SuppressNextPostprocessReload)
                 {
                     VFSDiskStore.SuppressNextPostprocessReload = false;
+                    VFSDiskStore.NotifyEditorsChanged(notifyBrowsers: true);
                 }
                 else
                 {
@@ -87,11 +88,8 @@ namespace Nova.VFS.Editor
                     return;
 
                 VFSDiskStore.SyncWithAssetDatabase();
+                VFSDiskStore.NotifyEditorsChanged(notifyBrowsers: true);
             }
-
-            VFSBrowser[] browsers = Resources.FindObjectsOfTypeAll<VFSBrowser>();
-            for (int i = 0; i < browsers.Length; i++)
-                browsers[i].NotifyExternalTreeChanged();
         }
 
         private static bool ContainsVfsConfigPath(string[] paths)

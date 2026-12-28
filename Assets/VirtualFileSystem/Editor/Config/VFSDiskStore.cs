@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Xml;
 using UnityEditor;
+using UnityEditorInternal;
 using UnityEngine;
 
 namespace Nova.VFS.Editor
@@ -81,12 +82,14 @@ namespace Nova.VFS.Editor
             root.ValidateTreeConflicts();
             RebuildGuidIndex(root);
             cachedRoot = root;
+            NotifyEditorsChanged(notifyBrowsers: true);
             return root;
         }
 
         public static void SaveAll(VFSTreeNode root = null)
         {
             root = root ?? Root;
+            cachedRoot = root;
             EnsureDefaultDisk(root);
             string dir = VFSEditorPaths.ConfigDirectoryFullPath;
             Directory.CreateDirectory(dir);
@@ -130,6 +133,8 @@ namespace Nova.VFS.Editor
                 SuppressNextPostprocessReload = true;
                 AssetDatabase.Refresh();
             }
+
+            NotifyEditorsChanged(notifyBrowsers: false);
         }
 
         /// <summary>
@@ -200,7 +205,7 @@ namespace Nova.VFS.Editor
                 if (upgraded)
                 {
                     SaveAll(root);
-                    NotifyBrowsersExternalChanged();
+                    NotifyEditorsChanged(notifyBrowsers: true);
                 }
                 return true;
             }
@@ -216,15 +221,20 @@ namespace Nova.VFS.Editor
             root.SortChildrenRecursive();
             root.ValidateTreeConflicts();
             SaveAll(root);
-            NotifyBrowsersExternalChanged();
+            NotifyEditorsChanged(notifyBrowsers: true);
             return true;
         }
 
-        private static void NotifyBrowsersExternalChanged()
+        internal static void NotifyEditorsChanged(bool notifyBrowsers)
         {
-            VFSBrowser[] browsers = Resources.FindObjectsOfTypeAll<VFSBrowser>();
-            for (int i = 0; i < browsers.Length; i++)
-                browsers[i].NotifyExternalTreeChanged();
+            if (notifyBrowsers)
+            {
+                VFSBrowser[] browsers = Resources.FindObjectsOfTypeAll<VFSBrowser>();
+                for (int i = 0; i < browsers.Length; i++)
+                    browsers[i].NotifyExternalTreeChanged();
+            }
+
+            InternalEditorUtility.RepaintAllViews();
         }
 
         /// <summary>

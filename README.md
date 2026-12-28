@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.2.0-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.2.1-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -144,10 +144,10 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 
 ```text
 # GitHub
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1
 
 # Gitee 镜像
-https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -157,7 +157,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1"
   }
 }
 ```
@@ -167,7 +167,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.0"
+    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.2.1"
   }
 }
 ```
@@ -230,7 +230,7 @@ public class GameBoot : MonoBehaviour
   - **历史版本**：展示全应用版本的历史构建（5 列均支持点击表头排序，各应用最新版带绿点标识）；行内提供 **`全量导出 ▾`**（文件夹 / `.zip` / 覆盖到 `StreamingAssets`）与 **`删除版本`**（自动联动回收零引用的孤儿 `.pkg`）。
   - **随包状态条**：窗口底部实时显示 `StreamingAssets/Nova/{Platform}/` 当前存放的版本、包完整度（空 / 完整 / 部分随包 / 应用版本不匹配警告），并提供一键 `清空随包` 与 `打开`（与 `vfs_config.xml` 平级隔离，清空/覆盖随包不会误删启动配置文件）。
 - **依赖与分包分析（Tab 1）**：
-  - 展示总包数、源总体积、共享包统计、**包分类构成**（点击分类行联动筛选）、**包体积分布**（4 色堆叠柱状图：显式 / 共享 / 场景 / Raw，悬停看明细）、**首包强引用冲突告警**，以及可排序多列表格与包内资产 / 上下游依赖一键跳转检视器。
+  - 展示总包数、源总体积、共享包统计、**包分类构成**（点击分类行联动筛选）、**包体积分布**（4 色堆叠柱状图：显式 / 共享 / 场景 / Raw，悬停看明细）、**首包强引用冲突告警**，以及可排序多列表格与包详情检视器（包含资产/内联列表支持按体积、路径、类型排序与类型体积占比筛选，上下游依赖链支持多维排序与一键跳转，大包列表内置视口裁剪虚拟滚动）。
 - **启动配置（Tab 2，快捷菜单 `VFS > 启动配置`）**：
   - 可视化编辑 `Assets/StreamingAssets/Nova/vfs_config.xml` 中的 6 个启动底层参数（`PlayMode`、`RemoteBaseUrl`、`AppendPlatformAndAppVersion`、`MaxConcurrentDownloads`、`AutoLoadResidentShaders`、`WarmUpShaderVariants`），采用**脏标记 (`*`) + 显式保存按钮**，并内置远端拼接路径样式提示、最终请求 URL 实时预览、内联校验与模式场景说明。
   - 运行期动态参数（`LogLoadErrors`、`IdleUnloadDelaySeconds`、`EnableRuntimeMonitor`）不在面板公开，保存时直接按代码默认值输出至 `<Runtime>` 节点。

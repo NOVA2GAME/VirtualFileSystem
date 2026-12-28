@@ -107,6 +107,7 @@ namespace Nova.VFS.Editor
         // 鼠标悬停高亮状态（仿 Hierarchy）
         private bool isMouseOverTree;
 
+        public VFSTreeNode ModelRoot => modelRoot;
         public bool HasClipboardData => clipboardNodes.Count > 0;
 
         public static void ClearSubAssetCache()

@@ -36,6 +36,160 @@ namespace Nova.VFS.Editor
             ReverseDeps = 2
         }
 
+        private enum DetailAssetSortMode
+        {
+            SizeDesc = 0,
+            SizeAsc = 1,
+            PathAsc = 2,
+            TypeThenSizeDesc = 3
+        }
+
+        private enum DetailDepSortMode
+        {
+            SizeDesc = 0,
+            SizeAsc = 1,
+            NameAsc = 2,
+            CategoryThenSizeDesc = 3
+        }
+
+        private enum AssetTypeGroup : byte
+        {
+            Texture = 0,
+            Model = 1,
+            Material = 2,
+            Prefab = 3,
+            Animation = 4,
+            Audio = 5,
+            Scene = 6,
+            Shader = 7,
+            Video = 8,
+            Other = 9
+        }
+
+        private sealed class AssetTypeSummary
+        {
+            public AssetTypeGroup Group;
+            public string Label;
+            public int PrimaryCount;
+            public int InlinedCount;
+            public int TotalCount => PrimaryCount + InlinedCount;
+            public ulong PrimaryBytes;
+            public ulong InlinedBytes;
+            public ulong TotalBytes => PrimaryBytes + InlinedBytes;
+            public float Percent;
+            public string ChipText;
+            public string Tooltip;
+        }
+
+        private sealed class DetailViewCache
+        {
+            public PackageRowModel Package;
+            public DetailAssetSortMode AssetSortMode;
+            public AssetTypeGroup? AssetTypeFilter;
+            public DetailDepSortMode DepSortMode;
+
+            public readonly List<AssetTypeSummary> TypeSummaries = new List<AssetTypeSummary>();
+            public readonly Dictionary<AssetTypeGroup, int> TypeRankByVolume = new Dictionary<AssetTypeGroup, int>();
+            public readonly List<VFSBuildAssetNode> FilteredPrimaryAssets = new List<VFSBuildAssetNode>();
+            public readonly List<VFSBuildAssetNode> FilteredInlinedAssets = new List<VFSBuildAssetNode>();
+            public ulong FilteredPrimaryBytes;
+            public ulong FilteredInlinedBytes;
+            public readonly List<string> SortedDirectDeps = new List<string>();
+            public readonly List<string> SortedReverseDeps = new List<string>();
+        }
+
+        private static readonly string[] AssetSortLabels =
+        {
+            "排序: 体积 ↓",
+            "排序: 体积 ↑",
+            "排序: 路径 A-Z",
+            "排序: 类型+体积 ↓"
+        };
+
+        private static readonly string[] DepSortLabels =
+        {
+            "排序: 体积 ↓",
+            "排序: 体积 ↑",
+            "排序: 名称 A-Z",
+            "排序: 分组+体积 ↓"
+        };
+
+        private static readonly Dictionary<string, AssetTypeGroup> ExtensionToTypeGroup =
+            new Dictionary<string, AssetTypeGroup>(StringComparer.OrdinalIgnoreCase)
+            {
+                // 贴图 / 光照图
+                { ".png", AssetTypeGroup.Texture },
+                { ".jpg", AssetTypeGroup.Texture },
+                { ".jpeg", AssetTypeGroup.Texture },
+                { ".tga", AssetTypeGroup.Texture },
+                { ".psd", AssetTypeGroup.Texture },
+                { ".psb", AssetTypeGroup.Texture },
+                { ".tif", AssetTypeGroup.Texture },
+                { ".tiff", AssetTypeGroup.Texture },
+                { ".bmp", AssetTypeGroup.Texture },
+                { ".gif", AssetTypeGroup.Texture },
+                { ".exr", AssetTypeGroup.Texture },
+                { ".hdr", AssetTypeGroup.Texture },
+                { ".dds", AssetTypeGroup.Texture },
+                { ".ktx", AssetTypeGroup.Texture },
+                { ".webp", AssetTypeGroup.Texture },
+                { ".cubemap", AssetTypeGroup.Texture },
+                { ".rendertexture", AssetTypeGroup.Texture },
+                // 模型 / 网格
+                { ".fbx", AssetTypeGroup.Model },
+                { ".obj", AssetTypeGroup.Model },
+                { ".dae", AssetTypeGroup.Model },
+                { ".3ds", AssetTypeGroup.Model },
+                { ".dxf", AssetTypeGroup.Model },
+                { ".max", AssetTypeGroup.Model },
+                { ".mb", AssetTypeGroup.Model },
+                { ".ma", AssetTypeGroup.Model },
+                { ".blend", AssetTypeGroup.Model },
+                { ".mesh", AssetTypeGroup.Model },
+                { ".gltf", AssetTypeGroup.Model },
+                { ".glb", AssetTypeGroup.Model },
+                // 材质
+                { ".mat", AssetTypeGroup.Material },
+                { ".physicmaterial", AssetTypeGroup.Material },
+                { ".physicsmaterial2d", AssetTypeGroup.Material },
+                // 预制体
+                { ".prefab", AssetTypeGroup.Prefab },
+                // 动画 / 时间轴
+                { ".anim", AssetTypeGroup.Animation },
+                { ".controller", AssetTypeGroup.Animation },
+                { ".overridecontroller", AssetTypeGroup.Animation },
+                { ".mask", AssetTypeGroup.Animation },
+                { ".playable", AssetTypeGroup.Animation },
+                { ".timeline", AssetTypeGroup.Animation },
+                // 音频
+                { ".wav", AssetTypeGroup.Audio },
+                { ".mp3", AssetTypeGroup.Audio },
+                { ".ogg", AssetTypeGroup.Audio },
+                { ".aiff", AssetTypeGroup.Audio },
+                { ".aif", AssetTypeGroup.Audio },
+                { ".flac", AssetTypeGroup.Audio },
+                { ".mod", AssetTypeGroup.Audio },
+                { ".it", AssetTypeGroup.Audio },
+                { ".s3m", AssetTypeGroup.Audio },
+                { ".xm", AssetTypeGroup.Audio },
+                { ".mixer", AssetTypeGroup.Audio },
+                // 场景
+                { ".unity", AssetTypeGroup.Scene },
+                // Shader
+                { ".shader", AssetTypeGroup.Shader },
+                { ".shadergraph", AssetTypeGroup.Shader },
+                { ".shadersubgraph", AssetTypeGroup.Shader },
+                { ".compute", AssetTypeGroup.Shader },
+                { ".shadervariants", AssetTypeGroup.Shader },
+                // 视频
+                { ".mp4", AssetTypeGroup.Video },
+                { ".mov", AssetTypeGroup.Video },
+                { ".webm", AssetTypeGroup.Video },
+                { ".avi", AssetTypeGroup.Video },
+                { ".m4v", AssetTypeGroup.Video },
+                { ".ogv", AssetTypeGroup.Video }
+            };
+
         private sealed class PackageRowModel
         {
             public PlannedPackage Package;
@@ -652,6 +806,10 @@ namespace Nova.VFS.Editor
 
         private PackageRowModel selectedPackage;
         private DetailTab selectedDetailTab = DetailTab.Assets;
+        private DetailAssetSortMode detailAssetSortMode = DetailAssetSortMode.SizeDesc;
+        private DetailDepSortMode detailDepSortMode = DetailDepSortMode.SizeDesc;
+        private AssetTypeGroup? assetTypeFilter;
+        private DetailViewCache detailCache;
         private float detailPaneRatio = 0.38f;
         private bool isDraggingSplitter;
         private Vector2 alertsScroll;
@@ -659,6 +817,9 @@ namespace Nova.VFS.Editor
 
         private static GUIStyle detailHeaderStyle;
         private static GUIStyle rightMiniStyle;
+        private static GUIStyle centerSubtleMiniStyle;
+        private static GUIStyle chipButtonStyle;
+        private static GUIStyle chipActiveButtonStyle;
 
         public DateTime? LastAnalyzedAtLocal => snapshot?.AnalyzedAtLocal;
 
@@ -670,6 +831,8 @@ namespace Nova.VFS.Editor
         public void SetGroupingResult(VFSGroupingResult result)
         {
             snapshot = result != null ? AnalysisSnapshot.Build(result) : null;
+            detailCache = null;
+            assetTypeFilter = null;
             if (snapshot != null)
                 showAlerts = snapshot.Result.ExternalStrongRefIssues.Count > 0;
 
@@ -776,8 +939,13 @@ namespace Nova.VFS.Editor
                     tableHeader,
                     pkg =>
                     {
-                        selectedPackage = pkg;
-                        detailScroll = Vector2.zero;
+                        if (!ReferenceEquals(selectedPackage, pkg))
+                        {
+                            selectedPackage = pkg;
+                            assetTypeFilter = null;
+                            detailCache = null;
+                            detailScroll = Vector2.zero;
+                        }
                         repaintCallback?.Invoke();
                     });
             }
@@ -1229,7 +1397,7 @@ namespace Nova.VFS.Editor
             string metaText = $"{pkg.GroupingTag}  ·  {VFSUtility.FormatBytes(pkg.EstimatedSourceBytes)}";
             GUI.Label(new Rect(headerRect.xMax - rightMetaW - 6f, headerRect.y + 3f, rightMetaW, 18f), metaText, GetRightMiniStyle());
 
-            // 2. 详情三子页签
+            // 2. 详情三子页签 + 右侧排序选择器
             var tabRect = new Rect(rect.x, headerRect.yMax, rect.width, tabBarH);
             GUI.Box(tabRect, GUIContent.none, EditorStyles.toolbar);
 
@@ -1243,7 +1411,9 @@ namespace Nova.VFS.Editor
                 $"被谁依赖 ({selectedPackage.ReverseDeps.Count})"
             };
 
-            var tabButtonsRect = new Rect(tabRect.x + 4f, tabRect.y, Mathf.Min(420f, tabRect.width - 8f), tabBarH);
+            const float sortPopupW = 132f;
+            float maxTabW = Mathf.Max(140f, tabRect.width - sortPopupW - 14f);
+            var tabButtonsRect = new Rect(tabRect.x + 4f, tabRect.y, Mathf.Min(420f, maxTabW), tabBarH);
             int nextTab = GUI.Toolbar(tabButtonsRect, (int)selectedDetailTab, tabLabels, EditorStyles.toolbarButton);
             if (nextTab != (int)selectedDetailTab)
             {
@@ -1251,54 +1421,442 @@ namespace Nova.VFS.Editor
                 detailScroll = Vector2.zero;
             }
 
+            var sortPopupRect = new Rect(tabRect.xMax - sortPopupW - 4f, tabRect.y, sortPopupW, tabBarH);
+            if (selectedDetailTab == DetailTab.Assets)
+            {
+                int nextSort = EditorGUI.Popup(sortPopupRect, (int)detailAssetSortMode, AssetSortLabels, EditorStyles.toolbarPopup);
+                if (nextSort != (int)detailAssetSortMode)
+                {
+                    detailAssetSortMode = (DetailAssetSortMode)nextSort;
+                    detailCache = null;
+                    detailScroll = Vector2.zero;
+                }
+            }
+            else
+            {
+                int nextSort = EditorGUI.Popup(sortPopupRect, (int)detailDepSortMode, DepSortLabels, EditorStyles.toolbarPopup);
+                if (nextSort != (int)detailDepSortMode)
+                {
+                    detailDepSortMode = (DetailDepSortMode)nextSort;
+                    detailCache = null;
+                    detailScroll = Vector2.zero;
+                }
+            }
+
+            DetailViewCache cache = GetOrBuildDetailCache(selectedPackage);
+            float bodyTopY = tabRect.yMax;
+
+            // 2b. 包含资产页签：当资产总数 >= 2 时展示按体积降序排列的类型构成筛选条
+            if (selectedDetailTab == DetailTab.Assets &&
+                selectedPackage.TotalAssetCount >= 2 &&
+                cache.TypeSummaries.Count > 0)
+            {
+                const float typeBarH = 22f;
+                var typeBarRect = new Rect(rect.x, bodyTopY, rect.width, typeBarH);
+                DrawDetailTypeSummaryBar(typeBarRect, cache);
+                bodyTopY = typeBarRect.yMax;
+            }
+
             // 3. 明细滚动区
-            var bodyRect = new Rect(rect.x, tabRect.yMax, rect.width, Mathf.Max(20f, rect.yMax - tabRect.yMax));
+            var bodyRect = new Rect(rect.x, bodyTopY, rect.width, Mathf.Max(20f, rect.yMax - bodyTopY));
             switch (selectedDetailTab)
             {
                 case DetailTab.Assets:
-                    DrawDetailAssetsList(bodyRect, pkg);
+                    DrawDetailAssetsList(bodyRect, cache);
                     break;
                 case DetailTab.DirectDeps:
-                    DrawDetailPackageLinksList(bodyRect, selectedPackage.DirectDeps, "该包无直接下游依赖包。");
+                    DrawDetailPackageLinksList(bodyRect, cache.SortedDirectDeps, "该包无直接下游依赖包。");
                     break;
                 case DetailTab.ReverseDeps:
-                    DrawDetailPackageLinksList(bodyRect, selectedPackage.ReverseDeps, "无上游包依赖此包（通常为显式入口包 / 场景包 / RawFile）。");
+                    DrawDetailPackageLinksList(bodyRect, cache.SortedReverseDeps, "无上游包依赖此包（通常为显式入口包 / 场景包 / RawFile）。");
                     break;
             }
         }
 
-        private void DrawDetailAssetsList(Rect bodyRect, PlannedPackage pkg)
+        private DetailViewCache GetOrBuildDetailCache(PackageRowModel row)
         {
-            const float rowH = 20f;
-            const float sectionH = 20f;
-            bool hasInlined = pkg.InlinedImplicitAssets.Count > 0;
-            float contentHeight =
-                sectionH + pkg.Assets.Count * rowH +
-                (hasInlined ? (6f + sectionH + pkg.InlinedImplicitAssets.Count * rowH) : 0f) + 6f;
+            if (detailCache != null &&
+                ReferenceEquals(detailCache.Package, row) &&
+                detailCache.AssetSortMode == detailAssetSortMode &&
+                detailCache.AssetTypeFilter == assetTypeFilter &&
+                detailCache.DepSortMode == detailDepSortMode)
+            {
+                return detailCache;
+            }
 
-            var viewRect = new Rect(0f, 0f, Mathf.Max(100f, bodyRect.width - 16f), contentHeight);
-            detailScroll = GUI.BeginScrollView(bodyRect, detailScroll, viewRect);
+            var cache = new DetailViewCache
+            {
+                Package = row,
+                AssetSortMode = detailAssetSortMode,
+                AssetTypeFilter = assetTypeFilter,
+                DepSortMode = detailDepSortMode
+            };
 
-            float y = 2f;
-            GUI.Label(new Rect(8f, y, viewRect.width - 16f, sectionH), $"主资产 ({pkg.Assets.Count})", EditorStyles.miniBoldLabel);
-            y += sectionH;
+            PlannedPackage pkg = row.Package;
+            ulong totalPackageBytes = pkg.EstimatedSourceBytes;
+            var summaryMap = new Dictionary<AssetTypeGroup, AssetTypeSummary>();
+
+            void AccumulateSummary(VFSBuildAssetNode asset, bool isInlined)
+            {
+                AssetTypeGroup group = ClassifyAssetTypeGroup(asset);
+                if (!summaryMap.TryGetValue(group, out AssetTypeSummary sum))
+                {
+                    sum = new AssetTypeSummary
+                    {
+                        Group = group,
+                        Label = GetAssetTypeLabel(group)
+                    };
+                    summaryMap.Add(group, sum);
+                }
+
+                if (isInlined)
+                {
+                    sum.InlinedCount++;
+                    sum.InlinedBytes += asset.FileSizeBytes;
+                }
+                else
+                {
+                    sum.PrimaryCount++;
+                    sum.PrimaryBytes += asset.FileSizeBytes;
+                }
+            }
+
+            for (int i = 0; i < pkg.Assets.Count; i++)
+                AccumulateSummary(pkg.Assets[i], isInlined: false);
+            for (int i = 0; i < pkg.InlinedImplicitAssets.Count; i++)
+                AccumulateSummary(pkg.InlinedImplicitAssets[i], isInlined: true);
+
+            cache.TypeSummaries.AddRange(summaryMap.Values);
+            cache.TypeSummaries.Sort((a, b) =>
+            {
+                int cmp = b.TotalBytes.CompareTo(a.TotalBytes);
+                if (cmp != 0)
+                    return cmp;
+                cmp = b.TotalCount.CompareTo(a.TotalCount);
+                return cmp != 0 ? cmp : a.Group.CompareTo(b.Group);
+            });
+
+            for (int i = 0; i < cache.TypeSummaries.Count; i++)
+            {
+                AssetTypeSummary s = cache.TypeSummaries[i];
+                cache.TypeRankByVolume[s.Group] = i;
+                s.Percent = totalPackageBytes > 0 ? (float)((double)s.TotalBytes * 100.0 / totalPackageBytes) : 0f;
+                string pctStr = s.TotalBytes == 0
+                    ? "0%"
+                    : s.Percent < 1f
+                        ? "<1%"
+                        : s.Percent < 10f
+                            ? $"{s.Percent:F1}%"
+                            : $"{s.Percent:F0}%";
+                s.ChipText = $"{s.Label} {s.TotalCount} · {VFSUtility.FormatBytes(s.TotalBytes)} ({pctStr})";
+                s.Tooltip =
+                    $"{s.Label}：共 {s.TotalCount} 个资产（主 {s.PrimaryCount} + 内联 {s.InlinedCount}）\n" +
+                    $"源体积：{VFSUtility.FormatBytes(s.TotalBytes)}（占本包 {s.Percent:F1}%；主 {VFSUtility.FormatBytes(s.PrimaryBytes)} / 内联 {VFSUtility.FormatBytes(s.InlinedBytes)}）\n" +
+                    "点击仅查看该类型资产，再次点击取消筛选。";
+            }
 
             for (int i = 0; i < pkg.Assets.Count; i++)
             {
-                DrawDetailAssetRow(new Rect(4f, y, viewRect.width - 8f, rowH), pkg.Assets[i], isInlined: false, i);
-                y += rowH;
+                VFSBuildAssetNode asset = pkg.Assets[i];
+                if (!assetTypeFilter.HasValue || ClassifyAssetTypeGroup(asset) == assetTypeFilter.Value)
+                {
+                    cache.FilteredPrimaryAssets.Add(asset);
+                    cache.FilteredPrimaryBytes += asset.FileSizeBytes;
+                }
+            }
+
+            for (int i = 0; i < pkg.InlinedImplicitAssets.Count; i++)
+            {
+                VFSBuildAssetNode asset = pkg.InlinedImplicitAssets[i];
+                if (!assetTypeFilter.HasValue || ClassifyAssetTypeGroup(asset) == assetTypeFilter.Value)
+                {
+                    cache.FilteredInlinedAssets.Add(asset);
+                    cache.FilteredInlinedBytes += asset.FileSizeBytes;
+                }
+            }
+
+            Comparison<VFSBuildAssetNode> assetComparer = CreateAssetComparer(detailAssetSortMode, cache.TypeRankByVolume);
+            cache.FilteredPrimaryAssets.Sort(assetComparer);
+            cache.FilteredInlinedAssets.Sort(assetComparer);
+
+            cache.SortedDirectDeps.AddRange(row.DirectDeps);
+            cache.SortedReverseDeps.AddRange(row.ReverseDeps);
+            Comparison<string> depComparer = CreateDepComparer(detailDepSortMode, snapshot.RowByName);
+            cache.SortedDirectDeps.Sort(depComparer);
+            cache.SortedReverseDeps.Sort(depComparer);
+
+            detailCache = cache;
+            return cache;
+        }
+
+        private static Comparison<VFSBuildAssetNode> CreateAssetComparer(
+            DetailAssetSortMode mode,
+            Dictionary<AssetTypeGroup, int> typeRankByVolume)
+        {
+            return (a, b) =>
+            {
+                int cmp;
+                switch (mode)
+                {
+                    case DetailAssetSortMode.SizeDesc:
+                        cmp = b.FileSizeBytes.CompareTo(a.FileSizeBytes);
+                        break;
+                    case DetailAssetSortMode.SizeAsc:
+                        cmp = a.FileSizeBytes.CompareTo(b.FileSizeBytes);
+                        break;
+                    case DetailAssetSortMode.TypeThenSizeDesc:
+                    {
+                        AssetTypeGroup ga = ClassifyAssetTypeGroup(a);
+                        AssetTypeGroup gb = ClassifyAssetTypeGroup(b);
+                        int ra = typeRankByVolume.TryGetValue(ga, out int r1) ? r1 : int.MaxValue;
+                        int rb = typeRankByVolume.TryGetValue(gb, out int r2) ? r2 : int.MaxValue;
+                        cmp = ra.CompareTo(rb);
+                        if (cmp == 0)
+                            cmp = b.FileSizeBytes.CompareTo(a.FileSizeBytes);
+                        break;
+                    }
+                    default:
+                        cmp = string.Compare(a.UnityAssetPath, b.UnityAssetPath, StringComparison.OrdinalIgnoreCase);
+                        break;
+                }
+
+                if (cmp == 0)
+                    cmp = string.Compare(a.UnityAssetPath, b.UnityAssetPath, StringComparison.OrdinalIgnoreCase);
+                return cmp != 0 ? cmp : string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase);
+            };
+        }
+
+        private static Comparison<string> CreateDepComparer(
+            DetailDepSortMode mode,
+            Dictionary<string, PackageRowModel> rowByName)
+        {
+            return (a, b) =>
+            {
+                rowByName.TryGetValue(a, out PackageRowModel ma);
+                rowByName.TryGetValue(b, out PackageRowModel mb);
+                ulong sizeA = ma != null ? ma.Package.EstimatedSourceBytes : 0UL;
+                ulong sizeB = mb != null ? mb.Package.EstimatedSourceBytes : 0UL;
+
+                int cmp;
+                switch (mode)
+                {
+                    case DetailDepSortMode.SizeDesc:
+                        cmp = sizeB.CompareTo(sizeA);
+                        break;
+                    case DetailDepSortMode.SizeAsc:
+                        cmp = sizeA.CompareTo(sizeB);
+                        break;
+                    case DetailDepSortMode.NameAsc:
+                    {
+                        string titleA = ma != null ? ma.DisplayTitle : a;
+                        string titleB = mb != null ? mb.DisplayTitle : b;
+                        cmp = string.Compare(titleA, titleB, StringComparison.OrdinalIgnoreCase);
+                        break;
+                    }
+                    case DetailDepSortMode.CategoryThenSizeDesc:
+                    {
+                        string catA = ma != null ? ma.CategoryShortLabel : string.Empty;
+                        string catB = mb != null ? mb.CategoryShortLabel : string.Empty;
+                        cmp = string.Compare(catA, catB, StringComparison.OrdinalIgnoreCase);
+                        if (cmp == 0)
+                            cmp = sizeB.CompareTo(sizeA);
+                        break;
+                    }
+                    default:
+                        cmp = sizeB.CompareTo(sizeA);
+                        break;
+                }
+
+                return cmp != 0 ? cmp : string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            };
+        }
+
+        private void DrawDetailTypeSummaryBar(Rect barRect, DetailViewCache cache)
+        {
+            EnsureDetailStyles();
+
+            Color bg = EditorGUIUtility.isProSkin ? new Color(0.17f, 0.17f, 0.17f, 1f) : new Color(0.86f, 0.86f, 0.86f, 1f);
+            Color border = EditorGUIUtility.isProSkin ? new Color(0.11f, 0.11f, 0.11f, 1f) : new Color(0.68f, 0.68f, 0.68f, 1f);
+            EditorGUI.DrawRect(barRect, bg);
+            EditorGUI.DrawRect(new Rect(barRect.x, barRect.yMax - 1f, barRect.width, 1f), border);
+
+            float x = barRect.x + 6f;
+            float chipY = barRect.y + 2f;
+            float chipH = barRect.height - 4f;
+            const float gap = 4f;
+            const float overflowBtnW = 48f;
+
+            // 若当前已按某类型筛选，左侧提供快捷「全部」复位按钮
+            if (assetTypeFilter.HasValue)
+            {
+                const float allBtnW = 38f;
+                if (GUI.Button(new Rect(x, chipY, allBtnW, chipH), new GUIContent("全部", "清除类型筛选，显示本包全部资产"), chipButtonStyle))
+                {
+                    assetTypeFilter = null;
+                    detailCache = null;
+                    detailScroll = Vector2.zero;
+                    return;
+                }
+                x += allBtnW + gap;
+            }
+
+            List<AssetTypeSummary> summaries = cache.TypeSummaries;
+            int overflowStartIndex = summaries.Count;
+
+            for (int i = 0; i < summaries.Count; i++)
+            {
+                AssetTypeSummary s = summaries[i];
+                bool isActive = assetTypeFilter.HasValue && assetTypeFilter.Value == s.Group;
+                GUIStyle style = isActive ? chipActiveButtonStyle : chipButtonStyle;
+                var content = new GUIContent(s.ChipText, s.Tooltip);
+                float w = Mathf.Ceil(style.CalcSize(content).x) + 10f;
+
+                bool hasMoreAfter = i < summaries.Count - 1;
+                float reserveRight = hasMoreAfter ? (overflowBtnW + gap + 4f) : 6f;
+                if (x + w > barRect.xMax - reserveRight && i > 0)
+                {
+                    overflowStartIndex = i;
+                    break;
+                }
+
+                float drawW = Mathf.Min(w, Mathf.Max(40f, barRect.xMax - x - 6f));
+                Color prevBg = GUI.backgroundColor;
+                if (isActive)
+                    GUI.backgroundColor = EditorGUIUtility.isProSkin ? new Color(0.32f, 0.62f, 0.96f, 1f) : new Color(0.45f, 0.72f, 1f, 1f);
+
+                if (GUI.Button(new Rect(x, chipY, drawW, chipH), content, style))
+                {
+                    assetTypeFilter = isActive ? (AssetTypeGroup?)null : s.Group;
+                    detailCache = null;
+                    detailScroll = Vector2.zero;
+                    GUI.backgroundColor = prevBg;
+                    return;
+                }
+
+                GUI.backgroundColor = prevBg;
+                x += drawW + gap;
+            }
+
+            if (overflowStartIndex < summaries.Count)
+            {
+                int hiddenCount = summaries.Count - overflowStartIndex;
+                bool activeInOverflow = false;
+                for (int i = overflowStartIndex; i < summaries.Count; i++)
+                {
+                    if (assetTypeFilter.HasValue && assetTypeFilter.Value == summaries[i].Group)
+                    {
+                        activeInOverflow = true;
+                        break;
+                    }
+                }
+
+                Color prevBg = GUI.backgroundColor;
+                if (activeInOverflow)
+                    GUI.backgroundColor = EditorGUIUtility.isProSkin ? new Color(0.32f, 0.62f, 0.96f, 1f) : new Color(0.45f, 0.72f, 1f, 1f);
+
+                var overflowRect = new Rect(barRect.xMax - overflowBtnW - 4f, chipY, overflowBtnW, chipH);
+                if (GUI.Button(overflowRect, new GUIContent($"+{hiddenCount} ▾", "展开其余资产类型"), activeInOverflow ? chipActiveButtonStyle : chipButtonStyle))
+                {
+                    var menu = new GenericMenu();
+                    for (int i = overflowStartIndex; i < summaries.Count; i++)
+                    {
+                        AssetTypeSummary item = summaries[i];
+                        bool on = assetTypeFilter.HasValue && assetTypeFilter.Value == item.Group;
+                        menu.AddItem(new GUIContent(item.ChipText), on, () =>
+                        {
+                            assetTypeFilter = on ? (AssetTypeGroup?)null : item.Group;
+                            detailCache = null;
+                            detailScroll = Vector2.zero;
+                            repaintCallback?.Invoke();
+                        });
+                    }
+                    menu.ShowAsContext();
+                }
+
+                GUI.backgroundColor = prevBg;
+            }
+        }
+
+        private void DrawDetailAssetsList(Rect bodyRect, DetailViewCache cache)
+        {
+            const float rowH = 20f;
+            const float sectionH = 20f;
+
+            List<VFSBuildAssetNode> primary = cache.FilteredPrimaryAssets;
+            List<VFSBuildAssetNode> inlined = cache.FilteredInlinedAssets;
+            bool hasPrimary = primary.Count > 0;
+            bool hasInlined = inlined.Count > 0;
+
+            if (!hasPrimary && !hasInlined)
+            {
+                GUI.Label(new Rect(bodyRect.x + 12f, bodyRect.y + 12f, bodyRect.width - 24f, 20f),
+                    "当前类型筛选下无匹配资产。", EditorStyles.centeredGreyMiniLabel);
+                return;
+            }
+
+            float y = 2f;
+            float primaryHeaderY = y;
+            float primaryListY = 0f;
+            if (hasPrimary)
+            {
+                y += sectionH;
+                primaryListY = y;
+                y += primary.Count * rowH;
+            }
+
+            float inlinedHeaderY = 0f;
+            float inlinedListY = 0f;
+            if (hasInlined)
+            {
+                if (hasPrimary)
+                    y += 6f;
+                inlinedHeaderY = y;
+                y += sectionH;
+                inlinedListY = y;
+                y += inlined.Count * rowH;
+            }
+
+            float contentHeight = y + 6f;
+            var viewRect = new Rect(0f, 0f, Mathf.Max(100f, bodyRect.width - 16f), contentHeight);
+            detailScroll = GUI.BeginScrollView(bodyRect, detailScroll, viewRect);
+
+            float visMinY = detailScroll.y - rowH;
+            float visMaxY = detailScroll.y + bodyRect.height + rowH;
+            string filterSuffix = assetTypeFilter.HasValue ? $" · 仅看[{GetAssetTypeLabel(assetTypeFilter.Value)}]" : string.Empty;
+
+            if (hasPrimary)
+            {
+                if (primaryHeaderY + sectionH >= visMinY && primaryHeaderY <= visMaxY)
+                {
+                    GUI.Label(
+                        new Rect(8f, primaryHeaderY, viewRect.width - 16f, sectionH),
+                        $"主资产{filterSuffix} ({primary.Count} · {VFSUtility.FormatBytes(cache.FilteredPrimaryBytes)})",
+                        EditorStyles.miniBoldLabel);
+                }
+
+                int firstIdx = Mathf.Clamp(Mathf.FloorToInt((visMinY - primaryListY) / rowH), 0, primary.Count);
+                int lastIdx = Mathf.Clamp(Mathf.CeilToInt((visMaxY - primaryListY) / rowH), 0, primary.Count);
+                for (int i = firstIdx; i < lastIdx; i++)
+                {
+                    DrawDetailAssetRow(new Rect(4f, primaryListY + i * rowH, viewRect.width - 8f, rowH), primary[i], isInlined: false, i);
+                }
             }
 
             if (hasInlined)
             {
-                y += 6f;
-                GUI.Label(new Rect(8f, y, viewRect.width - 16f, sectionH), $"内联独占隐式依赖 ({pkg.InlinedImplicitAssets.Count})", EditorStyles.miniBoldLabel);
-                y += sectionH;
-
-                for (int i = 0; i < pkg.InlinedImplicitAssets.Count; i++)
+                if (inlinedHeaderY + sectionH >= visMinY && inlinedHeaderY <= visMaxY)
                 {
-                    DrawDetailAssetRow(new Rect(4f, y, viewRect.width - 8f, rowH), pkg.InlinedImplicitAssets[i], isInlined: true, i);
-                    y += rowH;
+                    GUI.Label(
+                        new Rect(8f, inlinedHeaderY, viewRect.width - 16f, sectionH),
+                        $"内联独占隐式依赖{filterSuffix} ({inlined.Count} · {VFSUtility.FormatBytes(cache.FilteredInlinedBytes)})",
+                        EditorStyles.miniBoldLabel);
+                }
+
+                int firstIdx = Mathf.Clamp(Mathf.FloorToInt((visMinY - inlinedListY) / rowH), 0, inlined.Count);
+                int lastIdx = Mathf.Clamp(Mathf.CeilToInt((visMaxY - inlinedListY) / rowH), 0, inlined.Count);
+                for (int i = firstIdx; i < lastIdx; i++)
+                {
+                    DrawDetailAssetRow(new Rect(4f, inlinedListY + i * rowH, viewRect.width - 8f, rowH), inlined[i], isInlined: true, i);
                 }
             }
 
@@ -1307,6 +1865,8 @@ namespace Nova.VFS.Editor
 
         private void DrawDetailAssetRow(Rect rowRect, VFSBuildAssetNode asset, bool isInlined, int index)
         {
+            EnsureDetailStyles();
+
             bool matchesSearch = !string.IsNullOrEmpty(searchText) && AssetMatchesSearch(asset, searchText);
             if (matchesSearch)
             {
@@ -1323,6 +1883,7 @@ namespace Nova.VFS.Editor
 
             const float pingBtnW = 46f;
             const float sizeW = 74f;
+            const float typeW = 44f;
             float x = rowRect.x + (isInlined ? 14f : 4f);
 
             Texture icon = !string.IsNullOrEmpty(asset.UnityAssetPath) ? AssetDatabase.GetCachedIcon(asset.UnityAssetPath) : null;
@@ -1334,9 +1895,16 @@ namespace Nova.VFS.Editor
 
             string prefix = isInlined ? "↳ " : string.Empty;
             string vfsSuffix = asset.VfsPaths.Count > 0 ? $"   [VFS: {string.Join(", ", asset.VfsPaths)}]" : string.Empty;
-            float textW = Mathf.Max(60f, rowRect.xMax - x - sizeW - pingBtnW - 10f);
+            float textW = Mathf.Max(60f, rowRect.xMax - x - typeW - sizeW - pingBtnW - 14f);
             var textRect = new Rect(x, rowRect.y + 1f, textW, rowRect.height - 2f);
             GUI.Label(textRect, $"{prefix}{asset.UnityAssetPath}{vfsSuffix}", EditorStyles.miniLabel);
+
+            string typeLabel = GetAssetTypeLabel(ClassifyAssetTypeGroup(asset));
+            Color prevColor = GUI.color;
+            GUI.color = new Color(prevColor.r, prevColor.g, prevColor.b, 0.70f);
+            GUI.Label(new Rect(rowRect.xMax - pingBtnW - sizeW - typeW - 10f, rowRect.y + 1f, typeW, rowRect.height - 2f),
+                typeLabel, centerSubtleMiniStyle);
+            GUI.color = prevColor;
 
             GUI.Label(new Rect(rowRect.xMax - pingBtnW - sizeW - 6f, rowRect.y + 1f, sizeW, rowRect.height - 2f),
                 VFSUtility.FormatBytes(asset.FileSizeBytes), GetRightMiniStyle());
@@ -1360,13 +1928,19 @@ namespace Nova.VFS.Editor
             }
 
             const float rowH = 22f;
+            const float startY = 3f;
             var viewRect = new Rect(0f, 0f, Mathf.Max(100f, bodyRect.width - 16f), packageNames.Count * rowH + 6f);
             detailScroll = GUI.BeginScrollView(bodyRect, detailScroll, viewRect);
 
-            for (int i = 0; i < packageNames.Count; i++)
+            float visMinY = detailScroll.y - rowH;
+            float visMaxY = detailScroll.y + bodyRect.height + rowH;
+            int firstIdx = Mathf.Clamp(Mathf.FloorToInt((visMinY - startY) / rowH), 0, packageNames.Count);
+            int lastIdx = Mathf.Clamp(Mathf.CeilToInt((visMaxY - startY) / rowH), 0, packageNames.Count);
+
+            for (int i = firstIdx; i < lastIdx; i++)
             {
                 string pkgName = packageNames[i];
-                var rowRect = new Rect(4f, 3f + i * rowH, viewRect.width - 8f, rowH);
+                var rowRect = new Rect(4f, startY + i * rowH, viewRect.width - 8f, rowH);
                 if ((i & 1) == 1)
                 {
                     Color alt = EditorGUIUtility.isProSkin ? new Color(1f, 1f, 1f, 0.03f) : new Color(0f, 0f, 0f, 0.03f);
@@ -1416,6 +1990,66 @@ namespace Nova.VFS.Editor
             }
 
             GUI.EndScrollView();
+        }
+
+        private static AssetTypeGroup ClassifyAssetTypeGroup(VFSBuildAssetNode asset)
+        {
+            if (asset == null)
+                return AssetTypeGroup.Other;
+
+            if (asset.Category == VFSBuildAssetCategory.Scene)
+                return AssetTypeGroup.Scene;
+            if (asset.Category == VFSBuildAssetCategory.CustomShader)
+                return AssetTypeGroup.Shader;
+
+            string ext = !string.IsNullOrEmpty(asset.UnityAssetPath) ? Path.GetExtension(asset.UnityAssetPath) : string.Empty;
+            if (!string.IsNullOrEmpty(ext) && ExtensionToTypeGroup.TryGetValue(ext, out AssetTypeGroup group))
+                return group;
+
+            return AssetTypeGroup.Other;
+        }
+
+        private static string GetAssetTypeLabel(AssetTypeGroup group)
+        {
+            switch (group)
+            {
+                case AssetTypeGroup.Texture: return "贴图";
+                case AssetTypeGroup.Model: return "模型";
+                case AssetTypeGroup.Material: return "材质";
+                case AssetTypeGroup.Prefab: return "预制体";
+                case AssetTypeGroup.Animation: return "动画";
+                case AssetTypeGroup.Audio: return "音频";
+                case AssetTypeGroup.Scene: return "场景";
+                case AssetTypeGroup.Shader: return "Shader";
+                case AssetTypeGroup.Video: return "视频";
+                default: return "其他";
+            }
+        }
+
+        private static void EnsureDetailStyles()
+        {
+            if (centerSubtleMiniStyle == null)
+            {
+                centerSubtleMiniStyle = new GUIStyle(EditorStyles.miniLabel)
+                {
+                    alignment = TextAnchor.MiddleCenter
+                };
+            }
+            if (chipButtonStyle == null)
+            {
+                chipButtonStyle = new GUIStyle(EditorStyles.miniButton)
+                {
+                    fontSize = 10,
+                    padding = new RectOffset(5, 5, 1, 1)
+                };
+            }
+            if (chipActiveButtonStyle == null)
+            {
+                chipActiveButtonStyle = new GUIStyle(chipButtonStyle)
+                {
+                    fontStyle = FontStyle.Bold
+                };
+            }
         }
 
         private void JumpToPackage(string packageName)

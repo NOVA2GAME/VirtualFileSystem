@@ -565,6 +565,34 @@ namespace Nova.VFS.Tests.EditMode
         }
 
         [Test]
+        public void DiskStore_LoadAll_SynchronizesOpenVfsBrowserRoot()
+        {
+            VFSBrowser browser = UnityEngine.ScriptableObject.CreateInstance<VFSBrowser>();
+            try
+            {
+                System.Reflection.PropertyInfo rootProp = typeof(VFSBrowser).GetProperty(
+                    "CurrentTreeRoot",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert.IsNotNull(rootProp);
+
+                var initialRoot = rootProp.GetValue(browser) as VFSTreeNode;
+                Assert.IsNotNull(initialRoot);
+                Assert.AreSame(VFSDiskStore.Root, initialRoot);
+
+                VFSTreeNode reloadedRoot = VFSDiskStore.LoadAll();
+                Assert.AreNotSame(initialRoot, reloadedRoot);
+                Assert.AreSame(
+                    reloadedRoot,
+                    rootProp.GetValue(browser) as VFSTreeNode,
+                    "外部调用 VFSDiskStore.LoadAll() 重建树后，已打开的 VFSBrowser 必须同步切换到新 Root，避免后续删除/编辑操作与缓存树引用分裂。");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(browser);
+            }
+        }
+
+        [Test]
         public void EditorPaths_MapsBuildTargetToExplicitPlatformDirectory()
         {
             Assert.AreEqual(VFSPlatform.Windows, VFSEditorPaths.MapBuildTargetToPlatform(UnityEditor.BuildTarget.StandaloneWindows64));

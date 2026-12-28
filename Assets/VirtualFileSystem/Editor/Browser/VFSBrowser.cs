@@ -37,6 +37,8 @@ namespace Nova.VFS.Editor
             InitializeTree();
         }
 
+        internal VFSTreeNode CurrentTreeRoot => treeView?.ModelRoot;
+
         public void NotifyExternalTreeChanged()
         {
             if (treeView != null)
@@ -51,7 +53,7 @@ namespace Nova.VFS.Editor
                 VFSDiskStore.Root,
                 onTreeModified: () =>
                 {
-                    VFSDiskStore.SaveAll();
+                    VFSDiskStore.SaveAll(treeView.ModelRoot);
                     Repaint();
                 },
                 onSelectionChanged: Repaint);
