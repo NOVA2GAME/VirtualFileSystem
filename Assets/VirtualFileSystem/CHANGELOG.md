@@ -5,6 +5,18 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **配置化启动与严格 XML 配置解析**：新增 `VFSBootConfig` 与全平台异步加载器 `VFSBootConfigLoader`（桌面/iOS/Editor 直读，Android/WebGL 通过 `UnityWebRequest` 读取），配置路径 `VFSPaths.BootConfigFilePath` 固定位于 `StreamingAssets/Nova/vfs_config.xml`（与平台随包资源目录平级隔离）；配置划分为 `<Boot>`（`PlayMode`、`RemoteBaseUrl`、`AppendPlatformAndAppVersion`、`AutoLoadResidentShaders`、`WarmUpShaderVariants`、`MaxConcurrentDownloads`）与 `<Runtime>`（`LogLoadErrors`、`IdleUnloadDelaySeconds`、`EnableRuntimeMonitor`）两区，并对缺失文件、XML 语法错误、未知/重复节点、非法或数字枚举、联网空地址或非法 URL 实行 Fail-Loud 严格校验（兼容 UTF-8 BOM）。
+- **编辑器「启动配置」可视化面板与 CI 辅助工具**：在 `VFSAnalysisWindow`（「VFS/构建与分析」）新增「启动配置」页签及快捷菜单 `VFS/启动配置`，支持可视化编辑 `<Boot>` 启动参数、实时校验与最终远端 URL 预览、脏标记显式保存、重新读取、定位/打开配置文件与一键重置为默认离线配置（保存时 `<Runtime>` 固定按代码默认值输出）；新增 `VFSBootConfigEditorUtility.EnsureDefaultBootConfigExists()` 供编辑器与 CI 脚本调用。
+- **运行期动态参数接口与测试覆盖**：新增可读写属性 `VirtualFileSystem.IdleUnloadDelaySeconds`（`SetIdleUnloadDelay` 同步补齐 `NaN` / `Infinity` 与负数的安全钳制），以及 `VFSRuntimeMonitor.SetEnabled(bool)` 与 `VFSRuntimeMonitor.IsExpanded` 状态属性；补齐 `VFSBootConfigTests`（EditMode）、`VFSBootConfigAndIdempotentPlayModeTests`（PlayMode）回归测试套件与公开 API 契约校验。
+
+### Changed
+- **收敛为唯一配置化无参启动入口（Breaking）**：`VirtualFileSystem.InitAsync` 公开签名收敛为 `InitAsync(Func<VFSDownloadHandle, UniTask> onWeakOnlineUpdateAsync = null, CancellationToken ct = default)`，移除带 `VFSPlayMode` / `IRemoteFileSource` 参数的公开重载，并将 `VFSInitOptions` 及 `InitAsync(VFSInitOptions, ...)` 降级为 `internal`；真实后端（Player 与 Editor 真实 AB 模式）启动时自动加载并校验 `StreamingAssets/Nova/vfs_config.xml`，Editor `AssetDatabase` 模拟后端不依赖该配置文件以保持零打包开发体验。
+- **重复初始化幂等与并发重入防护**：`VirtualFileSystem` 已完成初始化后再次调用 `InitAsync` 时改为打印 `Debug.LogWarning` 并安全忽略返回；若前一次初始化尚未完成即发生并发重入，则直接抛出 `InvalidOperationException`；初始化异常或 `Shutdown()` 时统一复位 `logLoadErrors` 与 `idleUnloadDelaySeconds`。
+- **运行时监控面板改用顶部悬浮标题条交互（Breaking）**：`VFSRuntimeMonitor` 不再依赖旧 `UnityEngine.Input` 快捷键系统（移除 `ToggleKey`、`SetToggleKey` 及原 `VFSInitOptions.MonitorToggleKey`）；启用后在屏幕顶部显示可点击的 `Nova VFS Monitor` 悬浮标题条，点击展开完整监控窗口，`Hide()` 折叠回标题条，`SetEnabled(false)` 彻底关闭并销毁组件以维持关闭态零 `OnGUI` 开销。
+
 ## [1.1.2] - 2026-12-20
 
 ### Fixed
