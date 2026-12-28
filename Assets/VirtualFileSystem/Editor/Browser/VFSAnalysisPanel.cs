@@ -314,16 +314,17 @@ namespace Nova.VFS.Editor
                     }
                 }
 
+                // 注意：Unity EditorGUILayout.Popup 会把选项中的 '/' 解析为二级子菜单分隔符，此处避免使用 '/'
                 snap.CategoryDropdownLabels[(int)FilterCategory.All] = $"全部包 ({snap.CategoryCounts[(int)FilterCategory.All]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.SharedAll] = $"共享包 ({snap.CategoryCounts[(int)FilterCategory.SharedAll]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.SharedLarge] = $"SharedLarge ≥2MB ({snap.CategoryCounts[(int)FilterCategory.SharedLarge]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.SharedDir] = $"SharedDir 物理目录 ({snap.CategoryCounts[(int)FilterCategory.SharedDir]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.TinyLeafBucket] = $"TinyLeaf 8桶 ({snap.CategoryCounts[(int)FilterCategory.TinyLeafBucket]})";
-                snap.CategoryDropdownLabels[(int)FilterCategory.ExplicitOrMerge] = $"Explicit / Merge ({snap.CategoryCounts[(int)FilterCategory.ExplicitOrMerge]})";
+                snap.CategoryDropdownLabels[(int)FilterCategory.ExplicitOrMerge] = $"Explicit + Merge ({snap.CategoryCounts[(int)FilterCategory.ExplicitOrMerge]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.Scene] = $"Scene ({snap.CategoryCounts[(int)FilterCategory.Scene]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.SceneExclusive] = $"场景独占拆包 ({snap.CategoryCounts[(int)FilterCategory.SceneExclusive]})";
                 snap.CategoryDropdownLabels[(int)FilterCategory.RawFile] = $"RawFile ({snap.CategoryCounts[(int)FilterCategory.RawFile]})";
-                snap.CategoryDropdownLabels[(int)FilterCategory.ResidentOrCycle] = $"常驻 / 环路 ({snap.CategoryCounts[(int)FilterCategory.ResidentOrCycle]})";
+                snap.CategoryDropdownLabels[(int)FilterCategory.ResidentOrCycle] = $"常驻 + 环路 ({snap.CategoryCounts[(int)FilterCategory.ResidentOrCycle]})";
 
                 return snap;
             }
