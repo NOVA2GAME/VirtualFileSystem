@@ -5,6 +5,24 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-29
+
+### Added
+- **强类型组件托管实例化 API**：`VirtualFileSystem` 新增 `Instantiate<T>` 与 `InstantiateAsync<T>`（同步/异步全套路径与 `VFSAssetReference<T>` 重载，`where T : Component`）、强类型异步句柄 `AsyncInstantiateHandle<T>`（同时提供 `Instance` 组件与 `GameObject` 属性）以及 `ReleaseInstance(Component)`；实例化前自动预检预制体根节点是否挂载目标组件，避免产出孤儿物体或引用泄漏。
+- **弱引用对称重载与便捷扩展方法**：
+  - `VirtualFileSystem` 补齐 `LoadAllSubAssets<T>(VFSAssetReference)`、`LoadAllSubAssetsAsync<T>(VFSAssetReference)`、`CreateDownload(VFSAssetReference)` 与 `CreateDownload(IEnumerable<VFSAssetReference>)` 重载；
+  - 新增 `VFSAssetReferenceExtensions`，按引用种类精准暴露 `LoadAsset`/`LoadAssetAsync`、`LoadAllSubAssets`/`LoadAllSubAssetsAsync`、`Instantiate`/`InstantiateAsync`、`LoadScene`/`LoadSceneAsync`、`LoadRawFile`/`LoadRawFileAsync`、`Contains`、`IsLocallyReady` 与 `CreateDownload`（天然 `null` 安全，IDE 自动补全仅展示对应引用类型合法的操作）。
+- **自动化回归测试覆盖**：在 `VFSRuntimeLoadingPlayModeTests` 新增 4 条真实 AB 后端 PlayMode 回归用例，并在 `Tools/Test-VFSSource.ps1` 补齐新公开 API 的 Editor + Player 编译期契约校验。
+
+### Changed
+- **分包与分析预估体积改按当前平台导入产物计算**：`DependencyGraphBuilder` 对经 Importer 转码的资产（贴图、模型、音频、Shader、视频等）改为通过 `AssetDatabaseExperimental` 优先读取当前激活构建平台在 `Library/Artifacts/` 下的导入产物总大小（缺失时自动回退源文件大小）；`RawFile` 与 `.unity`/`.prefab`/`.mat`/`.asset` 等 Unity 原生序列化资产继续取 `Assets/` 文件大小；分析面板列头、KPI 与提示统一更新为「预估体积」，`README.md` 补充试算与构建前切换目标构建平台的使用约定。
+
+### Fixed
+- **修复真实 AB 后端按 `Component` 类型加载 Prefab 必失败的双后端不一致问题**：`VFSResourceManager` 同步与异步单资产加载当目标类型为 `Component` 时，改为从 `AssetBundle` 加载 `GameObject` 后取根组件，与 Editor 模拟后端及 `VFSAssetReference<TComponent>` 行为完全对齐。
+- **修复异步加载失败未手动 `Release()` 时的引用计数与依赖包泄漏**：`VFSResourceManager` 改为在主包资产载荷加载成功后再将依赖包移交至 `HeldPackages`，并在消费者失败/取消终态时自动幂等归还 `RefCount`，确保失败句柄不占用任何引用计数。
+- **消除 `SubAssetsHandle<T>.Assets` / `AsyncSubAssetsHandle<T>.Assets` 重复访问分配 GC**：`VFSResourceManager` 与 `EditorAssetDatabaseBackend` 过滤子资产时均直接构造真实类型 `T[]`，使 `handle.Assets` 连续读取零分配命中。
+- **修复依赖分析筛选下拉框出现多余二级子菜单**：替换 `VFSAnalysisPanel` 分类下拉项标签中的 `/` 字符为 `+`（`Explicit + Merge`、`常驻 + 环路`），避免 Unity `EditorGUILayout.Popup` 将 `/` 误解析为子菜单分隔符。
+
 ## [1.3.1] - 2026-12-28
 
 ### Added

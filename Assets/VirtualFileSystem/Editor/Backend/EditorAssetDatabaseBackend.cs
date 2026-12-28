@@ -398,22 +398,30 @@ namespace Nova.VFS.Editor
             if (info.Kind != VFSAssetKind.Asset)
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
 
+            Type elementType = assetType != null && typeof(UnityEngine.Object).IsAssignableFrom(assetType)
+                ? assetType
+                : typeof(UnityEngine.Object);
+
             UnityEngine.Object[] all = AssetDatabase.LoadAllAssetsAtPath(info.UnityAssetPath);
             var matched = new List<UnityEngine.Object>();
             if (all != null)
             {
                 for (int i = 0; i < all.Length; i++)
                 {
-                    if (all[i] != null && assetType.IsInstanceOfType(all[i]))
+                    if (all[i] != null && elementType.IsInstanceOfType(all[i]))
                         matched.Add(all[i]);
                 }
             }
 
             if (matched.Count == 0)
-                return HandleState.CreateImmediateFailure($"AssetDatabase 未找到类型为 {assetType.Name} 的子资产: {info.UnityAssetPath}");
+                return HandleState.CreateImmediateFailure($"AssetDatabase 未找到类型为 {elementType.Name} 的子资产: {info.UnityAssetPath}");
+
+            var typed = (UnityEngine.Object[])Array.CreateInstance(elementType, matched.Count);
+            for (int i = 0; i < matched.Count; i++)
+                typed[i] = matched[i];
 
             TrackedAsset tracked = Track(info);
-            return HandleState.CreateImmediateSubAssetsSuccess(matched.ToArray(), () => ReleaseTracked(tracked));
+            return HandleState.CreateImmediateSubAssetsSuccess(typed, () => ReleaseTracked(tracked));
         }
 
         private HandleState LoadRawInternal(VFSAssetInfo info)

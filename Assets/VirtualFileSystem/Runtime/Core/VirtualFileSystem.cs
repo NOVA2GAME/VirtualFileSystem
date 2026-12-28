@@ -348,9 +348,24 @@ namespace Nova.VFS
             return Backend.LoadAllSubAssetsSync<T>(info);
         }
 
+        public static SubAssetsHandle<T> LoadAllSubAssets<T>(VFSAssetReference reference) where T : UnityEngine.Object
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedSubAssetsSync<T>(error);
+            return Backend.LoadAllSubAssetsSync<T>(info);
+        }
+
         public static AsyncSubAssetsHandle<T> LoadAllSubAssetsAsync<T>(string vfsPath) where T : UnityEngine.Object
         {
             if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedSubAssetsAsync<T>(error);
+            return Backend.LoadAllSubAssetsAsync<T>(info);
+        }
+
+        public static AsyncSubAssetsHandle<T> LoadAllSubAssetsAsync<T>(VFSAssetReference reference) where T : UnityEngine.Object
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
                 return FailedSubAssetsAsync<T>(error);
             return Backend.LoadAllSubAssetsAsync<T>(info);
         }
@@ -403,6 +418,50 @@ namespace Nova.VFS
             return InstantiateSyncCore(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
         }
 
+        public static T Instantiate<T>(string vfsPath, Transform parent = null, bool worldPositionStays = false) where T : Component
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateComponentSyncCore<T>(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static T Instantiate<T>(string vfsPath, Vector3 position, Quaternion rotation, Transform parent = null) where T : Component
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateComponentSyncCore<T>(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
+        public static T Instantiate<T>(VFSAssetReference<T> reference, Transform parent = null, bool worldPositionStays = false) where T : Component
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateComponentSyncCore<T>(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static T Instantiate<T>(VFSAssetReference<T> reference, Vector3 position, Quaternion rotation, Transform parent = null) where T : Component
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+            {
+                LogLoadErrorIfEnabled(error);
+                return null;
+            }
+            return InstantiateComponentSyncCore<T>(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
         public static AsyncInstantiateHandle InstantiateAsync(string vfsPath, Transform parent = null, bool worldPositionStays = false)
         {
             if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
@@ -431,6 +490,34 @@ namespace Nova.VFS
             return InstantiateAsyncCore(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
         }
 
+        public static AsyncInstantiateHandle<T> InstantiateAsync<T>(string vfsPath, Transform parent = null, bool worldPositionStays = false) where T : Component
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync<T>(error);
+            return InstantiateComponentAsyncCore<T>(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static AsyncInstantiateHandle<T> InstantiateAsync<T>(string vfsPath, Vector3 position, Quaternion rotation, Transform parent = null) where T : Component
+        {
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync<T>(error);
+            return InstantiateComponentAsyncCore<T>(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
+        public static AsyncInstantiateHandle<T> InstantiateAsync<T>(VFSAssetReference<T> reference, Transform parent = null, bool worldPositionStays = false) where T : Component
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync<T>(error);
+            return InstantiateComponentAsyncCore<T>(info, parent, worldPositionStays, hasPose: false, default, Quaternion.identity);
+        }
+
+        public static AsyncInstantiateHandle<T> InstantiateAsync<T>(VFSAssetReference<T> reference, Vector3 position, Quaternion rotation, Transform parent = null) where T : Component
+        {
+            if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
+                return FailedInstantiateAsync<T>(error);
+            return InstantiateComponentAsyncCore<T>(info, parent, worldPositionStays: false, hasPose: true, position, rotation);
+        }
+
         /// <summary>
         /// 释放并销毁由 VirtualFileSystem.Instantiate / InstantiateAsync 产出的实例（亦可直接调用 UnityEngine.Object.Destroy）。
         /// </summary>
@@ -446,6 +533,15 @@ namespace Nova.VFS
                 UnityEngine.Object.Destroy(instance);
             else
                 UnityEngine.Object.DestroyImmediate(instance);
+        }
+
+        /// <summary>
+        /// 释放并销毁由 VirtualFileSystem.Instantiate&lt;T&gt; / InstantiateAsync&lt;T&gt; 产出的组件所属根物体。
+        /// </summary>
+        public static void ReleaseInstance(Component instance)
+        {
+            if (instance != null)
+                ReleaseInstance(instance.gameObject);
         }
 
         // =====================================================================
@@ -556,6 +652,28 @@ namespace Nova.VFS
                 {
                     if (!TryResolveAllByPath(path, infos, out string error))
                         throw new KeyNotFoundException(error);
+                }
+            }
+            return Backend.CreateDownload(infos);
+        }
+
+        public static VFSDownloadHandle CreateDownload(VFSAssetReference reference)
+        {
+            if (!TryResolveForDownload(reference, out VFSAssetInfo info, out string error))
+                throw new KeyNotFoundException(error);
+            return Backend.CreateDownload(new[] { info });
+        }
+
+        public static VFSDownloadHandle CreateDownload(IEnumerable<VFSAssetReference> references)
+        {
+            var infos = new List<VFSAssetInfo>();
+            if (references != null)
+            {
+                foreach (VFSAssetReference reference in references)
+                {
+                    if (!TryResolveForDownload(reference, out VFSAssetInfo info, out string error))
+                        throw new KeyNotFoundException(error);
+                    infos.Add(info);
                 }
             }
             return Backend.CreateDownload(infos);
@@ -689,6 +807,52 @@ namespace Nova.VFS
             return instance;
         }
 
+        private static T InstantiateComponentSyncCore<T>(
+            VFSAssetInfo info,
+            Transform parent,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation) where T : Component
+        {
+            AssetHandle<GameObject> handle = Backend.LoadAssetSync<GameObject>(info);
+            if (!handle.IsSucceed || handle.Asset == null)
+            {
+                handle.Release();
+                return null;
+            }
+
+            if (handle.Asset.GetComponent<T>() == null)
+            {
+                string err = $"预制体 '{info.VfsPath}' 根节点未挂载组件 {typeof(T).Name}。";
+                handle.Release();
+                LogLoadErrorIfEnabled(err);
+                return null;
+            }
+
+            GameObject instance = SpawnPrefabInstance(handle.Asset, parent, worldPositionStays, hasPose, position, rotation);
+            if (instance == null)
+            {
+                handle.Release();
+                return null;
+            }
+
+            T component = instance.GetComponent<T>();
+            if (component == null)
+            {
+                handle.Release();
+                if (Application.isPlaying)
+                    UnityEngine.Object.Destroy(instance);
+                else
+                    UnityEngine.Object.DestroyImmediate(instance);
+                LogLoadErrorIfEnabled($"预制体 '{info.VfsPath}' 实例化后未找到组件 {typeof(T).Name}。");
+                return null;
+            }
+
+            AttachInstanceReleaser(instance, info.Guid, handle.state, handle.generation);
+            return component;
+        }
+
         private static AsyncInstantiateHandle InstantiateAsyncCore(
             VFSAssetInfo info,
             Transform parent,
@@ -787,6 +951,123 @@ namespace Nova.VFS
             }
         }
 
+        private static AsyncInstantiateHandle<T> InstantiateComponentAsyncCore<T>(
+            VFSAssetInfo info,
+            Transform parent,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation) where T : Component
+        {
+            bool parentWasProvided = parent != null;
+            AsyncAssetHandle<GameObject> loadHandle = Backend.LoadAssetAsync<GameObject>(info);
+            bool canceled = false;
+
+            HandleState instState = HandleState.Rent(
+                releaseCallback: null,
+                cancelCallback: () =>
+                {
+                    canceled = true;
+                    loadHandle.Cancel();
+                    loadHandle.Release();
+                },
+                progressCallback: () => loadHandle.Progress,
+                returnToPool: false);
+
+            int instGen = instState.Generation;
+            CompleteInstantiateComponentAsync<T>(
+                info,
+                loadHandle,
+                instState,
+                instGen,
+                () => canceled,
+                parent,
+                parentWasProvided,
+                worldPositionStays,
+                hasPose,
+                position,
+                rotation).Forget();
+
+            return new AsyncInstantiateHandle<T>(instState, instGen);
+        }
+
+        private static async UniTaskVoid CompleteInstantiateComponentAsync<T>(
+            VFSAssetInfo info,
+            AsyncAssetHandle<GameObject> loadHandle,
+            HandleState instState,
+            int instGen,
+            Func<bool> isCanceled,
+            Transform parent,
+            bool parentWasProvided,
+            bool worldPositionStays,
+            bool hasPose,
+            Vector3 position,
+            Quaternion rotation) where T : Component
+        {
+            try
+            {
+                await loadHandle;
+
+                if (isCanceled() || !instState.IsValid(instGen))
+                {
+                    loadHandle.Release();
+                    return;
+                }
+
+                if (!loadHandle.IsSucceed || loadHandle.Asset == null)
+                {
+                    string err = loadHandle.Error ?? $"预制体加载失败: {info.VfsPath}";
+                    loadHandle.Release();
+                    instState.MarkFailed(err);
+                    return;
+                }
+
+                if (loadHandle.Asset.GetComponent<T>() == null)
+                {
+                    loadHandle.Release();
+                    instState.MarkFailed($"预制体 '{info.VfsPath}' 根节点未挂载组件 {typeof(T).Name}。");
+                    return;
+                }
+
+                if (parentWasProvided && parent == null)
+                {
+                    loadHandle.Release();
+                    instState.MarkCanceled("异步实例化目标父节点已销毁。");
+                    return;
+                }
+
+                GameObject instance = SpawnPrefabInstance(loadHandle.Asset, parent, worldPositionStays, hasPose, position, rotation);
+                if (instance == null)
+                {
+                    loadHandle.Release();
+                    instState.MarkFailed($"预制体实例化返回空对象: {info.VfsPath}");
+                    return;
+                }
+
+                T component = instance.GetComponent<T>();
+                if (component == null)
+                {
+                    loadHandle.Release();
+                    if (Application.isPlaying)
+                        UnityEngine.Object.Destroy(instance);
+                    else
+                        UnityEngine.Object.DestroyImmediate(instance);
+                    instState.MarkFailed($"预制体 '{info.VfsPath}' 实例化后未找到组件 {typeof(T).Name}。");
+                    return;
+                }
+
+                // 将 loadHandle 的引用租约完整转移给产出的根 GameObject
+                AttachInstanceReleaser(instance, info.Guid, loadHandle.state, loadHandle.generation);
+                instState.MarkInstanceSucceeded(instance, component);
+            }
+            catch (Exception ex)
+            {
+                loadHandle.Release();
+                if (instState.IsValid(instGen))
+                    instState.MarkFailed(ex.Message);
+            }
+        }
+
         private static GameObject SpawnPrefabInstance(
             GameObject prefab,
             Transform parent,
@@ -871,6 +1152,62 @@ namespace Nova.VFS
         private static bool TryResolveByRef(VFSRawReference reference, out VFSAssetInfo info, out string error) =>
             TryResolveByGuid(reference?.Guid, rawFile: true, out info, out error);
 
+        private static bool TryResolveForDownload(VFSAssetReference reference, out VFSAssetInfo info, out string error)
+        {
+            if (activeBackend == null)
+            {
+                info = null;
+                error = "VirtualFileSystem 尚未初始化，请先调用 InitAsync。";
+                return false;
+            }
+            if (reference == null || !reference.IsValid)
+            {
+                info = null;
+                error = "VFSAssetReference 为空（未绑定 GUID）。";
+                return false;
+            }
+
+            if (reference is VFSRawReference)
+            {
+                if (activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: true, out info))
+                {
+                    error = null;
+                    return true;
+                }
+                error = $"未找到 GUID 对应的 VFS RawFile 资源: '{reference.Guid}'";
+                return false;
+            }
+
+            if (reference is VFSSceneReference)
+            {
+                if (activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out info) &&
+                    info.Kind == VFSAssetKind.Scene)
+                {
+                    error = null;
+                    return true;
+                }
+                info = null;
+                error = $"未找到 GUID 对应的 VFS 场景资源: '{reference.Guid}'";
+                return false;
+            }
+
+            if (activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out info))
+            {
+                error = null;
+                return true;
+            }
+
+            if (reference.GetType() == typeof(VFSAssetReference) &&
+                activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: true, out info))
+            {
+                error = null;
+                return true;
+            }
+
+            error = $"未找到 GUID 对应的 VFS 资源: '{reference.Guid}'";
+            return false;
+        }
+
         private static bool TryResolveByGuid(string guid, bool rawFile, out VFSAssetInfo info, out string error)
         {
             if (activeBackend == null)
@@ -948,6 +1285,12 @@ namespace Nova.VFS
         {
             HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
             return new AsyncInstantiateHandle(state, state.Generation);
+        }
+
+        private static AsyncInstantiateHandle<T> FailedInstantiateAsync<T>(string error) where T : Component
+        {
+            HandleState state = HandleState.CreateImmediateFailure(error, returnToPool: false);
+            return new AsyncInstantiateHandle<T>(state, state.Generation);
         }
 
         private static SceneHandle FailedSceneSync(string error)

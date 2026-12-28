@@ -6,6 +6,7 @@ namespace Nova.VFS
     [PreferBinarySerialization]
     public sealed class VFSTestPayloadAsset : ScriptableObject
     {
+        [HideInInspector]
         public byte[] Payload;
         public Object Reference;
     }

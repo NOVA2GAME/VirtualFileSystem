@@ -34,6 +34,7 @@ namespace Nova.VFS
         public Func<byte[]> RawBytesCacher { get; private set; }
         public Scene SceneResult { get; private set; }
         public GameObject InstanceResult { get; private set; }
+        public Component ComponentResult { get; private set; }
         public bool IsReleased { get; private set; }
 
         public bool IsDone =>
@@ -75,6 +76,7 @@ namespace Nova.VFS
             state.RawBytesCacher = null;
             state.SceneResult = default;
             state.InstanceResult = null;
+            state.ComponentResult = null;
             state.onRelease = releaseCallback;
             state.onCancel = cancelCallback;
             state.progressGetter = progressCallback;
@@ -178,12 +180,13 @@ namespace Nova.VFS
             CompleteAndNotify();
         }
 
-        public void MarkInstanceSucceeded(GameObject instance)
+        public void MarkInstanceSucceeded(GameObject instance, Component component = null)
         {
             if (IsReleased || IsDone)
                 return;
 
             InstanceResult = instance;
+            ComponentResult = component;
             Status = VFSStatus.Succeed;
             CompleteAndNotify();
         }
@@ -279,6 +282,7 @@ namespace Nova.VFS
             RawBytesCacher = null;
             SceneResult = default;
             InstanceResult = null;
+            ComponentResult = null;
             completedInternal = null;
 
             VFSSharedAsyncGate gate = completionGate;

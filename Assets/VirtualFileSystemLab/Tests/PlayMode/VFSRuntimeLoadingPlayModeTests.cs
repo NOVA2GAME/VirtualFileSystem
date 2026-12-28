@@ -743,5 +743,199 @@ namespace Nova.VFS.Tests.PlayMode
             Assert.AreEqual(VFSStatus.Canceled, sceneHandle.Status);
             await sceneHandle;
         });
+
+        [UnityTest]
+        public IEnumerator RuntimeBundle_LoadComponent_AndStrongTypedInstantiate_SucceedsWithoutLeaks() => UniTask.ToCoroutine(async () =>
+        {
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
+
+            string cyclePkgName;
+            using (AssetHandle<VFSTestPeerLink> syncComp = VirtualFileSystem.LoadAsset<VFSTestPeerLink>("TestVFS/CycleA"))
+            {
+                Assert.IsTrue(syncComp.IsSucceed && syncComp.Asset != null, $"真实 AB 后端同步加载 Component 失败: {syncComp.Error}");
+                Assert.IsNotNull(syncComp.Asset.Peer, "CycleA 的 VFSTestPeerLink.Peer 应有效。");
+                cyclePkgName = VirtualFileSystem.CaptureDiagnosticsSnapshot().Assets
+                    .First(a => string.Equals(a.VfsPath, "TestVFS/CycleA", StringComparison.OrdinalIgnoreCase)).PackageName;
+            }
+
+            using (AsyncAssetHandle<VFSTestPeerLink> asyncComp = VirtualFileSystem.LoadAssetAsync<VFSTestPeerLink>("TestVFS/CycleA"))
+            {
+                await asyncComp;
+                Assert.IsTrue(asyncComp.IsSucceed && asyncComp.Asset != null, $"真实 AB 后端异步加载 Component 失败: {asyncComp.Error}");
+            }
+
+            // 强类型同步与异步组件实例化 + ReleaseInstance(Component) 自动归还计数
+            VFSTestPeerLink syncInst = VirtualFileSystem.Instantiate<VFSTestPeerLink>("TestVFS/CycleA");
+            Assert.IsNotNull(syncInst);
+            VirtualFileSystem.ReleaseInstance(syncInst);
+
+            AsyncInstantiateHandle<VFSTestPeerLink> asyncInst = VirtualFileSystem.InstantiateAsync<VFSTestPeerLink>("TestVFS/CycleA");
+            await asyncInst;
+            Assert.IsTrue(asyncInst.IsSucceed && asyncInst.Instance != null && asyncInst.GameObject != null,
+                $"强类型异步组件实例化失败: {asyncInst.Error}");
+            VirtualFileSystem.ReleaseInstance(asyncInst.Instance);
+
+            // 目标组件不存在于预制体时，不得产出残留物体也不得泄漏引用计数
+            Assert.IsNull(VirtualFileSystem.Instantiate<AudioSource>("TestVFS/Hero"));
+            AsyncInstantiateHandle<AudioSource> missingCompInst = VirtualFileSystem.InstantiateAsync<AudioSource>("TestVFS/Hero");
+            await missingCompInst;
+            Assert.AreEqual(VFSStatus.Failed, missingCompInst.Status);
+            Assert.IsNull(missingCompInst.Instance);
+            Assert.IsNull(missingCompInst.GameObject);
+
+            await UniTask.Yield();
+            await VirtualFileSystem.UnloadUnusedAsync();
+
+            VFSRuntimeSnapshot afterUnload = VirtualFileSystem.CaptureDiagnosticsSnapshot();
+            Assert.IsFalse(
+                afterUnload.Packages.Any(p => string.Equals(p.PackageName, cyclePkgName, StringComparison.OrdinalIgnoreCase)),
+                "强类型组件加载与实例化全部释放后，CycleA 所在包应被 UnloadUnusedAsync 回收。");
+        });
+
+        [UnityTest]
+        public IEnumerator AsyncLoadFailure_WithoutManualRelease_DoesNotLeakRefCountOrPackages() => UniTask.ToCoroutine(async () =>
+        {
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
+
+            // 刻意用错误类型异步加载 Hero（AB 加载成功后，资产按 AudioClip 类型加载失败），且故意不调用 Release()
+            AsyncAssetHandle<AudioClip> failed = VirtualFileSystem.LoadAssetAsync<AudioClip>("TestVFS/Hero");
+            await failed;
+            Assert.AreEqual(VFSStatus.Failed, failed.Status);
+            Assert.IsNull(failed.Asset);
+
+            await VirtualFileSystem.UnloadUnusedAsync();
+            VFSRuntimeSnapshot afterFailUnload = VirtualFileSystem.CaptureDiagnosticsSnapshot();
+            Assert.IsFalse(
+                afterFailUnload.Assets.Any(a => string.Equals(a.VfsPath, "TestVFS/Hero", StringComparison.OrdinalIgnoreCase)),
+                "异步加载失败后即使业务未手动 Release，也不应残留 RefCount > 0 的失败资产条目。");
+            Assert.IsFalse(
+                afterFailUnload.Packages.Any(p => !p.IsResident),
+                "异步加载失败后依赖包必须立即归还计数，UnloadUnusedAsync 后不应残留非常驻包。");
+
+            // 后续按正确类型再次加载并释放，应完全正常且无泄漏
+            using (AsyncAssetHandle<GameObject> retry = VirtualFileSystem.LoadAssetAsync<GameObject>("TestVFS/Hero"))
+            {
+                await retry;
+                Assert.IsTrue(retry.IsSucceed && retry.Asset != null, retry.Error);
+            }
+            await VirtualFileSystem.UnloadUnusedAsync();
+            Assert.IsFalse(VirtualFileSystem.CaptureDiagnosticsSnapshot().Packages.Any(p => !p.IsResident));
+        });
+
+        [UnityTest]
+        public IEnumerator SubAssetsHandle_Assets_ReturnsZeroAllocTypedArray() => UniTask.ToCoroutine(async () =>
+        {
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
+
+            using (SubAssetsHandle<Sprite> syncHandle = VirtualFileSystem.LoadAllSubAssets<Sprite>("TestVFS/Test_SpriteSheet"))
+            {
+                Assert.IsTrue(syncHandle.IsSucceed, syncHandle.Error);
+                IReadOnlyList<Sprite> first = syncHandle.Assets;
+                IReadOnlyList<Sprite> second = syncHandle.Assets;
+                Assert.IsInstanceOf<Sprite[]>(first, "底层应直接保存真实类型 T[]，避免每次访问重新分配数组。");
+                Assert.AreSame(first, second, "连续访问 SubAssetsHandle<T>.Assets 应返回同一数组实例（零重复分配）。");
+                Assert.GreaterOrEqual(first.Count, 4);
+            }
+
+            using (AsyncSubAssetsHandle<Sprite> asyncHandle = VirtualFileSystem.LoadAllSubAssetsAsync<Sprite>("TestVFS/Test_SpriteSheet"))
+            {
+                await asyncHandle;
+                Assert.IsTrue(asyncHandle.IsSucceed, asyncHandle.Error);
+                IReadOnlyList<Sprite> first = asyncHandle.Assets;
+                IReadOnlyList<Sprite> second = asyncHandle.Assets;
+                Assert.IsInstanceOf<Sprite[]>(first, "异步子资产句柄底层也应直接保存真实类型 T[]。");
+                Assert.AreSame(first, second, "连续访问 AsyncSubAssetsHandle<T>.Assets 应返回同一数组实例（零重复分配）。");
+                Assert.GreaterOrEqual(first.Count, 4);
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator VFSAssetReference_OverloadsAndFluentExtensions_WorkOnRealBundleBackend() => UniTask.ToCoroutine(async () =>
+        {
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
+
+            string cycleAGuid;
+            string heroGuid;
+            string sheetGuid;
+            string rawGuid;
+            using (AssetHandle<GameObject> h1 = VirtualFileSystem.LoadAsset<GameObject>("TestVFS/CycleA"))
+            using (AssetHandle<GameObject> h2 = VirtualFileSystem.LoadAsset<GameObject>("TestVFS/Hero"))
+            using (AssetHandle<Texture2D> h3 = VirtualFileSystem.LoadAsset<Texture2D>("TestVFS/Test_SpriteSheet"))
+            using (RawAssetHandle h4 = VirtualFileSystem.LoadRawFile("TestVFS/TestConfig"))
+            {
+                Assert.IsTrue(h1.IsSucceed && h2.IsSucceed && h3.IsSucceed && h4.IsSucceed);
+                VFSRuntimeSnapshot snap = VirtualFileSystem.CaptureDiagnosticsSnapshot();
+                cycleAGuid = snap.Assets.First(a => string.Equals(a.VfsPath, "TestVFS/CycleA", StringComparison.OrdinalIgnoreCase)).Guid;
+                heroGuid = snap.Assets.First(a => string.Equals(a.VfsPath, "TestVFS/Hero", StringComparison.OrdinalIgnoreCase)).Guid;
+                sheetGuid = snap.Assets.First(a => string.Equals(a.VfsPath, "TestVFS/Test_SpriteSheet", StringComparison.OrdinalIgnoreCase)).Guid;
+                rawGuid = snap.Assets.First(a => string.Equals(a.VfsPath, "TestVFS/TestConfig", StringComparison.OrdinalIgnoreCase)).Guid;
+            }
+            await VirtualFileSystem.UnloadUnusedAsync();
+
+            var peerRef = new VFSAssetReference<VFSTestPeerLink>(cycleAGuid);
+            var heroRef = new VFSAssetReference<GameObject>(heroGuid);
+            var sheetTexRef = new VFSAssetReference<Texture2D>(sheetGuid);
+            var sheetSpriteRef = new VFSAssetReference<Sprite>(sheetGuid);
+            var rawRef = new VFSRawReference(rawGuid);
+
+            Assert.IsTrue(peerRef.Contains() && peerRef.IsLocallyReady());
+            Assert.IsTrue(heroRef.Contains() && heroRef.IsLocallyReady());
+            Assert.IsTrue(rawRef.Contains() && rawRef.IsLocallyReady());
+
+            // 扩展方法加载 Component、GameObject 与实例化
+            using (AssetHandle<VFSTestPeerLink> h = peerRef.LoadAsset())
+                Assert.IsTrue(h.IsSucceed && h.Asset != null, h.Error);
+            using (AsyncAssetHandle<VFSTestPeerLink> ah = peerRef.LoadAssetAsync())
+            {
+                await ah;
+                Assert.IsTrue(ah.IsSucceed && ah.Asset != null, ah.Error);
+            }
+
+            VFSTestPeerLink instComp = peerRef.Instantiate();
+            Assert.IsNotNull(instComp);
+            VirtualFileSystem.ReleaseInstance(instComp);
+
+            AsyncInstantiateHandle<VFSTestPeerLink> asyncInstComp = peerRef.InstantiateAsync();
+            await asyncInstComp;
+            Assert.IsTrue(asyncInstComp.IsSucceed && asyncInstComp.Instance != null, asyncInstComp.Error);
+            VirtualFileSystem.ReleaseInstance(asyncInstComp.Instance);
+
+            GameObject heroGo = heroRef.Instantiate();
+            Assert.IsNotNull(heroGo);
+            VirtualFileSystem.ReleaseInstance(heroGo);
+
+            // LoadAllSubAssets 弱引用重载与扩展方法
+            using (SubAssetsHandle<Sprite> subByTexRef = VirtualFileSystem.LoadAllSubAssets<Sprite>(sheetTexRef))
+                Assert.IsTrue(subByTexRef.IsSucceed && subByTexRef.Assets.Count >= 4, subByTexRef.Error);
+            using (AsyncSubAssetsHandle<Sprite> subBySpriteRef = sheetSpriteRef.LoadAllSubAssetsAsync())
+            {
+                await subBySpriteRef;
+                Assert.IsTrue(subBySpriteRef.IsSucceed && subBySpriteRef.Assets.Count >= 4, subBySpriteRef.Error);
+            }
+
+            // VFSRawReference 扩展方法
+            using (RawAssetHandle rSync = rawRef.LoadRawFile())
+                Assert.IsTrue(rSync.IsSucceed && !string.IsNullOrEmpty(rSync.FilePath), rSync.Error);
+            using (AsyncRawAssetHandle rAsync = rawRef.LoadRawFileAsync())
+            {
+                await rAsync;
+                Assert.IsTrue(rAsync.IsSucceed && !string.IsNullOrEmpty(rAsync.FilePath), rAsync.Error);
+            }
+
+            // CreateDownload 弱引用重载与扩展方法（Standalone 下本地均已就绪，PendingPackageCount == 0）
+            VFSDownloadHandle dlSingle = peerRef.CreateDownload();
+            Assert.AreEqual(0, dlSingle.PendingPackageCount);
+            VFSDownloadHandle dlBatch = VirtualFileSystem.CreateDownload(new VFSAssetReference[] { peerRef, heroRef, rawRef });
+            Assert.AreEqual(0, dlBatch.PendingPackageCount);
+
+            // null 引用安全校验（不抛 NullReferenceException）
+            VFSAssetReference<Sprite> nullSpriteRef = null;
+            VFSAssetReference<GameObject> nullPrefabRef = null;
+            Assert.IsFalse(nullSpriteRef.Contains());
+            Assert.IsFalse(nullSpriteRef.IsLocallyReady());
+            Assert.IsNull(nullPrefabRef.Instantiate());
+            using (AssetHandle<Sprite> nullLoad = nullSpriteRef.LoadAsset())
+                Assert.AreEqual(VFSStatus.Failed, nullLoad.Status);
+        });
     }
 }

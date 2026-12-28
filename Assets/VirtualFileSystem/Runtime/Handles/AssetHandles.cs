@@ -630,6 +630,77 @@ namespace Nova.VFS
     }
 
     /// <summary>
+    /// 强类型组件异步预制体实例化句柄：
+    /// 加载完成后自动将引用所有权托管给产出的根 GameObject（随 Destroy(Instance.gameObject) 或 ReleaseInstance 自动归还），
+    /// 业务无需手动 Release 此句柄；若在加载完成前 Cancel，则不会产生孤儿物体。
+    /// </summary>
+    public readonly struct AsyncInstantiateHandle<T> : IEnumerator, IEquatable<AsyncInstantiateHandle<T>> where T : Component
+    {
+        internal readonly HandleState state;
+        internal readonly int generation;
+
+        internal AsyncInstantiateHandle(HandleState state, int generation)
+        {
+            this.state = state;
+            this.generation = generation;
+        }
+
+        public bool IsValid => state != null && state.IsValid(generation);
+        public bool IsDone => IsValid && state.IsDone;
+        public bool IsSucceed => IsValid && state.Status == VFSStatus.Succeed;
+        public VFSStatus Status => IsValid ? state.Status : VFSStatus.None;
+        public float Progress => IsValid ? state.Progress : 0f;
+        public string Error => IsValid ? state.Error : null;
+        public T Instance => IsSucceed ? state.ComponentResult as T : null;
+        public GameObject GameObject => IsSucceed ? state.InstanceResult : null;
+
+        public void OnCompleted(Action<AsyncInstantiateHandle<T>> callback)
+        {
+            if (callback == null || !IsValid)
+                return;
+            AsyncInstantiateHandle<T> captured = this;
+            state.SubscribeCompleted(generation, () => callback(captured));
+        }
+
+        public async UniTask<AsyncInstantiateHandle<T>> ToUniTask(CancellationToken ct = default)
+        {
+            if (!IsValid)
+                return this;
+
+            if (ct.CanBeCanceled)
+            {
+                AsyncInstantiateHandle<T> self = this;
+                using (ct.Register(() => self.Cancel()))
+                    await state.WaitForDoneAsync(generation);
+            }
+            else
+            {
+                await state.WaitForDoneAsync(generation);
+            }
+
+            return this;
+        }
+
+        public UniTask<AsyncInstantiateHandle<T>>.Awaiter GetAwaiter() => ToUniTask().GetAwaiter();
+
+        public void Cancel()
+        {
+            if (state != null)
+                state.Cancel(generation);
+        }
+
+        object IEnumerator.Current => null;
+        bool IEnumerator.MoveNext() => IsValid && !state.IsDone;
+        void IEnumerator.Reset() => throw new NotSupportedException();
+
+        public bool Equals(AsyncInstantiateHandle<T> other) => ReferenceEquals(state, other.state) && generation == other.generation;
+        public override bool Equals(object obj) => obj is AsyncInstantiateHandle<T> other && Equals(other);
+        public override int GetHashCode() => ((state?.GetHashCode() ?? 0) * 397) ^ generation;
+        public static bool operator ==(AsyncInstantiateHandle<T> left, AsyncInstantiateHandle<T> right) => left.Equals(right);
+        public static bool operator !=(AsyncInstantiateHandle<T> left, AsyncInstantiateHandle<T> right) => !left.Equals(right);
+    }
+
+    /// <summary>
     /// 异步场景加载句柄：
     /// 仅负责进度查询、AllowSceneActivation 控制与取消加载；
     /// 场景资源释放完全由 Unity SceneManager.sceneUnloaded 回调自动接管。

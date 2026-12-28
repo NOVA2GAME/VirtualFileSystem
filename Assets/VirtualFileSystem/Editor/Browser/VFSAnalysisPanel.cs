@@ -963,7 +963,7 @@ namespace Nova.VFS.Editor
                     },
                     new MultiColumnHeaderState.Column
                     {
-                        headerContent = new GUIContent("预估源体积"),
+                        headerContent = new GUIContent("预估体积"),
                         headerTextAlignment = TextAlignment.Right,
                         width = 96f,
                         minWidth = 78f,
@@ -1049,7 +1049,7 @@ namespace Nova.VFS.Editor
 
             DrawKpiItem("总包数", snapshot.TotalPackageCount.ToString());
             DrawKpiSeparator();
-            DrawKpiItem("源总体积", VFSUtility.FormatBytes(snapshot.TotalSourceBytes));
+            DrawKpiItem("预估总体积", VFSUtility.FormatBytes(snapshot.TotalSourceBytes));
             DrawKpiSeparator();
             DrawKpiItem("显式条目", res.ExplicitAssets.Count.ToString());
             DrawKpiSeparator();
@@ -1604,7 +1604,7 @@ namespace Nova.VFS.Editor
                 s.ChipText = $"{s.Label} {s.TotalCount} · {VFSUtility.FormatBytes(s.TotalBytes)} ({pctStr})";
                 s.Tooltip =
                     $"{s.Label}：共 {s.TotalCount} 个资产（主 {s.PrimaryCount} + 内联 {s.InlinedCount}）\n" +
-                    $"源体积：{VFSUtility.FormatBytes(s.TotalBytes)}（占本包 {s.Percent:F1}%；主 {VFSUtility.FormatBytes(s.PrimaryBytes)} / 内联 {VFSUtility.FormatBytes(s.InlinedBytes)}）\n" +
+                    $"预估体积：{VFSUtility.FormatBytes(s.TotalBytes)}（占本包 {s.Percent:F1}%；主 {VFSUtility.FormatBytes(s.PrimaryBytes)} / 内联 {VFSUtility.FormatBytes(s.InlinedBytes)}）\n" +
                     "点击仅查看该类型资产，再次点击取消筛选。";
             }
 

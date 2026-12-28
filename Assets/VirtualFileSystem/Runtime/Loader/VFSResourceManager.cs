@@ -386,6 +386,7 @@ namespace Nova.VFS
                 state,
                 gen,
                 consumerCts.Token,
+                ReleaseOnce,
                 DisposeConsumerCts).Forget();
             return state;
         }
@@ -399,6 +400,7 @@ namespace Nova.VFS
             HandleState state,
             int gen,
             CancellationToken consumerCt,
+            Action releaseOnce,
             Action disposeConsumerCts)
         {
             bool trackedWaiter = false;
@@ -425,7 +427,10 @@ namespace Nova.VFS
 
                 consumerCt.ThrowIfCancellationRequested();
                 if (!state.IsValid(gen))
+                {
+                    releaseOnce();
                     return;
+                }
 
                 if (IsAssetEntryReady(assetEntry, mode))
                 {
@@ -434,16 +439,19 @@ namespace Nova.VFS
                 }
                 else
                 {
+                    releaseOnce();
                     state.MarkFailed(assetEntry.Error ?? GetDefaultLoadError(info, mode));
                 }
             }
             catch (OperationCanceledException)
             {
+                releaseOnce();
                 if (state.IsValid(gen))
                     state.MarkCanceled();
             }
             catch (Exception ex)
             {
+                releaseOnce();
                 if (state.IsValid(gen))
                     state.MarkFailed(ex.Message);
             }
@@ -500,10 +508,13 @@ namespace Nova.VFS
                     throw new OperationCanceledException("VFS 已关闭。");
 
                 VFSPackageEntry mainPkg = pinnedEntries[pinnedEntries.Count - 1];
+                await LoadPayloadFromMainPackageAsync(info, mode, assetType, subAssetName, assetEntry, mainPkg);
+
+                if (isShutdown)
+                    throw new OperationCanceledException("VFS 已关闭。");
+
                 TransferOrReleasePinnedPackages(assetEntry, pinnedEntries);
                 ownershipTransferred = true;
-
-                await LoadPayloadFromMainPackageAsync(info, mode, assetType, subAssetName, assetEntry, mainPkg);
 
                 assetEntry.Status = VFSStatus.Succeed;
                 assetEntry.LoadProgress = 1f;
@@ -547,9 +558,12 @@ namespace Nova.VFS
             if (mode == AssetLoadMode.SingleAsset)
             {
                 bool hasSubAsset = !string.IsNullOrEmpty(subAssetName);
+                bool isComponentTarget = !hasSubAsset && assetType != null && typeof(Component).IsAssignableFrom(assetType);
                 AssetBundleRequest req = hasSubAsset
                     ? mainPkg.Bundle.LoadAssetWithSubAssetsAsync(info.UnityAssetPath, assetType)
-                    : mainPkg.Bundle.LoadAssetAsync(info.UnityAssetPath, assetType);
+                    : isComponentTarget
+                        ? mainPkg.Bundle.LoadAssetAsync<GameObject>(info.UnityAssetPath)
+                        : mainPkg.Bundle.LoadAssetAsync(info.UnityAssetPath, assetType);
                 while (!req.isDone)
                 {
                     assetEntry.LoadProgress = 0.75f + req.progress * 0.25f;
@@ -559,9 +573,20 @@ namespace Nova.VFS
                 if (isShutdown)
                     throw new OperationCanceledException("VFS 已关闭。");
 
-                UnityEngine.Object loaded = hasSubAsset
-                    ? FindMatchingSubAsset(req.allAssets, assetType, subAssetName)
-                    : req.asset;
+                UnityEngine.Object loaded;
+                if (hasSubAsset)
+                {
+                    loaded = FindMatchingSubAsset(req.allAssets, assetType, subAssetName);
+                }
+                else if (isComponentTarget)
+                {
+                    GameObject go = req.asset as GameObject;
+                    loaded = go != null ? go.GetComponent(assetType) : null;
+                }
+                else
+                {
+                    loaded = req.asset;
+                }
 
                 if (loaded == null)
                 {
@@ -821,7 +846,14 @@ namespace Nova.VFS
             string subAssetName)
         {
             if (string.IsNullOrEmpty(subAssetName))
+            {
+                if (assetType != null && typeof(Component).IsAssignableFrom(assetType))
+                {
+                    GameObject go = bundle.LoadAsset<GameObject>(assetPath);
+                    return go != null ? go.GetComponent(assetType) : null;
+                }
                 return bundle.LoadAsset(assetPath, assetType);
+            }
 
             UnityEngine.Object[] all = bundle.LoadAssetWithSubAssets(assetPath, assetType);
             return FindMatchingSubAsset(all, assetType, subAssetName);
@@ -850,17 +882,25 @@ namespace Nova.VFS
 
         private static UnityEngine.Object[] FilterMatchingSubAssets(UnityEngine.Object[] candidates, Type assetType)
         {
+            Type elementType = assetType != null && typeof(UnityEngine.Object).IsAssignableFrom(assetType)
+                ? assetType
+                : typeof(UnityEngine.Object);
+
             if (candidates == null || candidates.Length == 0)
-                return Array.Empty<UnityEngine.Object>();
+                return (UnityEngine.Object[])Array.CreateInstance(elementType, 0);
 
             var list = new List<UnityEngine.Object>(candidates.Length);
             for (int i = 0; i < candidates.Length; i++)
             {
                 UnityEngine.Object obj = candidates[i];
-                if (obj != null && assetType.IsInstanceOfType(obj))
+                if (obj != null && elementType.IsInstanceOfType(obj))
                     list.Add(obj);
             }
-            return list.ToArray();
+
+            var typed = (UnityEngine.Object[])Array.CreateInstance(elementType, list.Count);
+            for (int i = 0; i < list.Count; i++)
+                typed[i] = list[i];
+            return typed;
         }
 
         private void ReleaseAssetRef(AssetEntry entry)

@@ -86,7 +86,12 @@ using Nova.VFS;
 
 public static class ValidV2Usage
 {
-    public static async UniTask Run(VFSAssetReference<GameObject> prefabRef, VFSSceneReference sceneRef, VFSRawReference rawRef)
+    public static async UniTask Run(
+        VFSAssetReference<GameObject> prefabRef,
+        VFSAssetReference<Transform> compRef,
+        VFSAssetReference<Sprite> spriteRef,
+        VFSSceneReference sceneRef,
+        VFSRawReference rawRef)
     {
         await VirtualFileSystem.InitAsync();
         await VirtualFileSystem.InitAsync(async dl => { dl.Start(); await dl; }, CancellationToken.None);
@@ -101,16 +106,19 @@ public static class ValidV2Usage
         await VirtualFileSystem.PreloadResidentShadersAsync(warmUpVariants: true);
 
         bool ready = VirtualFileSystem.IsLocallyReady("UI/Main");
+        bool refReady = prefabRef.Contains() && prefabRef.IsLocallyReady() && compRef.Contains() && sceneRef.Contains() && rawRef.Contains();
         var paths = VirtualFileSystem.GetAssetPaths("UI", recursive: true);
 
         using (AssetHandle<GameObject> syncPrefab = VirtualFileSystem.LoadAsset<GameObject>("UI/Main")) { GameObject go1 = syncPrefab.Asset; }
-        using (AssetHandle<GameObject> syncRef = VirtualFileSystem.LoadAsset(prefabRef)) { }
+        using (AssetHandle<GameObject> syncRef = prefabRef.LoadAsset()) { }
+        using (AssetHandle<Transform> compSync = compRef.LoadAsset()) { }
         using (AssetHandle<Sprite> subSync = VirtualFileSystem.LoadSubAsset<Sprite>("UI/Sheet", "Icon_0")) { }
         using (SubAssetsHandle<Sprite> allSubSync = VirtualFileSystem.LoadAllSubAssets<Sprite>("UI/Sheet"))
         {
             var list = allSubSync.Assets;
             allSubSync.TryGet("Icon_0", out _);
         }
+        using (SubAssetsHandle<Sprite> allSubByRef = spriteRef.LoadAllSubAssets()) { }
 
         using (AsyncAssetHandle<GameObject> asyncPrefab = VirtualFileSystem.LoadAssetAsync<GameObject>("UI/Main"))
         {
@@ -119,16 +127,30 @@ public static class ValidV2Usage
             asyncPrefab.Cancel();
         }
 
-        using (AsyncAssetHandle<GameObject> asyncRef = VirtualFileSystem.LoadAssetAsync(prefabRef)) { await asyncRef.ToUniTask(); }
+        using (AsyncAssetHandle<GameObject> asyncRef = prefabRef.LoadAssetAsync()) { await asyncRef.ToUniTask(); }
+        using (AsyncAssetHandle<Transform> compAsync = compRef.LoadAssetAsync()) { await compAsync; }
         using (AsyncAssetHandle<Sprite> subAsync = VirtualFileSystem.LoadSubAssetAsync<Sprite>("UI/Sheet", "Icon_0")) { await subAsync; }
         using (AsyncSubAssetsHandle<Sprite> allSubAsync = VirtualFileSystem.LoadAllSubAssetsAsync<Sprite>("UI/Sheet")) { await allSubAsync; }
+        using (AsyncSubAssetsHandle<Sprite> allSubAsyncByRef = spriteRef.LoadAllSubAssetsAsync()) { await allSubAsyncByRef; }
 
         GameObject spawned = VirtualFileSystem.Instantiate("UI/Main");
         VirtualFileSystem.ReleaseInstance(spawned);
-        AsyncInstantiateHandle instAsync = VirtualFileSystem.InstantiateAsync(prefabRef);
+        GameObject spawnedByExt = prefabRef.Instantiate();
+        VirtualFileSystem.ReleaseInstance(spawnedByExt);
+        AsyncInstantiateHandle instAsync = prefabRef.InstantiateAsync();
         await instAsync;
         GameObject spawned2 = instAsync.Instance;
         VirtualFileSystem.ReleaseInstance(spawned2);
+
+        Transform compSpawned = VirtualFileSystem.Instantiate<Transform>("UI/Main");
+        VirtualFileSystem.ReleaseInstance(compSpawned);
+        Transform compSpawnedByRef = compRef.Instantiate();
+        VirtualFileSystem.ReleaseInstance(compSpawnedByRef);
+        AsyncInstantiateHandle<Transform> compInstAsync = compRef.InstantiateAsync();
+        await compInstAsync;
+        Transform compSpawned2 = compInstAsync.Instance;
+        GameObject compGo = compInstAsync.GameObject;
+        VirtualFileSystem.ReleaseInstance(compSpawned2);
 
         using (RawAssetHandle rawSync = VirtualFileSystem.LoadRawFile("Data/Cfg"))
         {
@@ -137,20 +159,22 @@ public static class ValidV2Usage
             string t = rawSync.ReadAllText();
             using (var s = rawSync.OpenRead()) { }
         }
-        using (AsyncRawAssetHandle rawAsync = VirtualFileSystem.LoadRawFileAsync(rawRef))
+        using (AsyncRawAssetHandle rawAsync = rawRef.LoadRawFileAsync())
         {
             await rawAsync;
             byte[] c = rawAsync.CacheBytes();
         }
 
-        SceneHandle sceneSync = VirtualFileSystem.LoadScene(sceneRef, LoadSceneMode.Additive);
+        SceneHandle sceneSync = sceneRef.LoadScene(LoadSceneMode.Additive);
         Scene s1 = sceneSync.Scene;
 
-        AsyncSceneHandle sceneAsync = VirtualFileSystem.LoadSceneAsync(sceneRef, mode: LoadSceneMode.Additive, allowSceneActivation: false);
+        AsyncSceneHandle sceneAsync = sceneRef.LoadSceneAsync(mode: LoadSceneMode.Additive, allowSceneActivation: false);
         sceneAsync.AllowSceneActivation = true;
         await sceneAsync;
 
         VFSDownloadHandle dl = VirtualFileSystem.CreateDownloadByPrefix("Level01");
+        VFSDownloadHandle dlByRef = prefabRef.CreateDownload();
+        VFSDownloadHandle dlByRefs = VirtualFileSystem.CreateDownload(new VFSAssetReference[] { prefabRef, sceneRef, rawRef });
         ulong pendingBytes = dl.TotalBytes;
         int pendingCount = dl.PendingPackageCount;
         dl.Start();

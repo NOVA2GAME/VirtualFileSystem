@@ -227,9 +227,20 @@ Assets/VirtualFileSystemLab/                    # 验证工程与回归套件（
 
 ---
 
-## 8. 后续计划
+## 8. 后续计划与待定增强项
 
-1. **首包随包裁剪（按需）**：在 `VFSDeploymentUtility` 与覆盖随包流程中支持按磁盘或路径前缀筛选仅拷贝首包所需 `.pkg`（保留完整清单），满足联网模式轻首包发版需求。
-2. **面向业务的使用文档**：编写接入指南、三模式选型与部署手册、预制体双路径（含未激活态克隆边界）、RawFile / 场景加载与 `F9` 监控使用说明。
-3. **多平台存储与构建适配**：按第 7.1 节备忘逐步补齐 Android / iOS / macOS / Linux / WebGL 适配层与对应真机验证。
-4. **下一阶段专项重构**：结合业务接入反馈推进下一阶段架构优化。
+### 8.1 已落地补充（代码审查与 API 友好度第一批）
+- **真实 AB 后端 `Component` 加载一致性**：`VFSResourceManager` 同步/异步加载当目标类型为 `Component` 时自动按 `GameObject` 加载并取根组件，与 Editor 模拟后端及 `VFSAssetReference<TComponent>` 保持 100% 一致。
+- **异步失败零泄漏与子资产零 GC**：异步加载失败时先归还临时依赖包与消费者 `RefCount` 再标记 `Failed`，杜绝业务漏调 `Release()` 导致包常驻；`SubAssetsHandle<T>.Assets` / `AsyncSubAssetsHandle<T>.Assets` 底层直接构造真实类型 `T[]`，多次读取零重新分配。
+- **API 友好度增强**：新增 `Instantiate<T>` / `InstantiateAsync<T>`（配套 `AsyncInstantiateHandle<T>` 与 `ReleaseInstance(Component)`）、`LoadAllSubAssets<T>(VFSAssetReference)` / `CreateDownload(VFSAssetReference)` 对称重载，以及 `VFSAssetReferenceExtensions` 便捷扩展方法（支持 `ref.LoadAsset()`、`ref.Instantiate()`、`sceneRef.LoadSceneAsync()`、`rawRef.LoadRawFileAsync()` 等）。
+- **分包与分析体积口径切换为 `Library/Artifacts/` 导入产物**：`DependencyGraphBuilder` 对经 Importer 转码的资产（贴图、模型、音频、Shader 等）改为优先读取当前激活平台在 `Library/Artifacts/` 下的导入产物总大小（缺失时自动回退源文件大小）；`RawFile` 与 `.unity`/`.prefab`/`.mat`/`.asset` 等原生序列化资产仍取 `Assets/` 文件大小；分包阈值沿用原有配置参数，分析页文案统一为「预估体积」；在 `README.md` 中约定试算与构建前先切换至目标构建平台。
+
+### 8.2 待定增强项（Backlog，暂不实施）
+1. **非 Prefab 句柄生命周期自动托管绑定（待定）**：
+   - 参考 UniTask / R3 的 `.AddTo(this)` 习惯，为 `AssetHandle` / `SubAssetsHandle` / `RawAssetHandle` 等提供绑定至宿主 `GameObject` / `Component` 的自动释放扩展（`OnDestroy` 批量 `Release`），以及面向非 `MonoBehaviour` 控制器/状态机的 `VFSAssetScope` 作用域容器，进一步降低业务漏释风险。
+2. **契约细节与一致性打磨（待定）**：
+   - **`ToUniTask(ct)` 静默取消语义显式说明**：明确标注令牌取消时返回 `Status == Canceled` 句柄而非抛出 `OperationCanceledException`（与原生 UniTask 习惯的差异提示）。
+   - **`CreateDownload` 路径缺失策略评估**：当前 `CreateDownload` 找不到路径/引用时抛出 `KeyNotFoundException`，而 `Load*` 全系返回 `Failed` 句柄；后续可评估是否保持抛异常并在 XML 注释显式声明，或统一返回 `Failed` 态 `VFSDownloadHandle`。
+   - **`Contains(VFSAssetReference)` 基类多态一致性**：当泛型 `VFSAssetReference<T>` 向上转型为基类 `VFSAssetReference` 调用 `Contains` 且目标资产为 `RawOnly` 时，按 `ReferenceKind` 统一判定以避免基类与泛型重载返回结果差异。
+3. **首包随包裁剪（按需）**：在 `VFSDeploymentUtility` 与覆盖随包流程中支持按磁盘或路径前缀筛选仅拷贝首包所需 `.pkg`（保留完整清单），满足联网模式轻首包发版需求。
+4. **多平台存储与构建适配**：按第 7.1 节备忘逐步补齐 Android / iOS / macOS / Linux / WebGL 适配层与对应真机验证。

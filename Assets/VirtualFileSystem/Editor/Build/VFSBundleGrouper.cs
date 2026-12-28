@@ -230,7 +230,7 @@ namespace Nova.VFS.Editor
             }
 
             // 4d. 超大场景独占纯叶子二次拆分（方案 A+）：
-            //     仅针对独占内联源体积 >= 64MB 的 SceneBundle，剥离其纯叶子独占资产（不依赖其他未分配独占资产），
+            //     仅针对独占内联预估体积 >= 64MB 的 SceneBundle，剥离其纯叶子独占资产（不依赖其他未分配独占资产），
             //     保证 0 冗余、0 造环、卸载生命周期 100% 随所属场景。
             SplitLargeSceneExclusiveLeaves(
                 packageByName,

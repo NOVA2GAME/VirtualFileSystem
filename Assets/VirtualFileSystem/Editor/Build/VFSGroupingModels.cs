@@ -102,12 +102,12 @@ namespace Nova.VFS.Editor
         public int TinyLeafBucketCount { get; set; } = 8;
 
         /// <summary>
-        /// 触发超大场景独占纯叶子二次拆分的场景独占内联源体积阈值（默认 64MB；设为 0 关闭二次拆分）。
+        /// 触发超大场景独占纯叶子二次拆分的场景独占内联预估体积阈值（默认 64MB；设为 0 关闭二次拆分）。
         /// </summary>
         public ulong SceneExclusiveSplitThresholdBytes { get; set; } = 64UL * 1024UL * 1024UL;
 
         /// <summary>
-        /// 超大场景内单个独占纯叶子资产独立成包的源体积阈值（默认 16MB；设为 0 不单独抽离大单文件）。
+        /// 超大场景内单个独占纯叶子资产独立成包的预估体积阈值（默认 16MB；设为 0 不单独抽离大单文件）。
         /// </summary>
         public ulong SceneExclusiveLargeAssetThresholdBytes { get; set; } = 16UL * 1024UL * 1024UL;
 
