@@ -14,8 +14,11 @@ namespace Nova.VFS
     {
         private readonly IFileStorage storage;
         private VFSDownloadManager downloadManager;
+        private VFSDownloadManager activeInitDownloadManager;
         private VFSResourceManager resourceManager;
         private CancellationTokenSource idleUnloadLoopCts;
+        private VFSDiskCoverageSnapshot cachedDiskCoverage = VFSDiskCoverageSnapshot.Empty;
+        private VFSSharedAsyncGate<VFSDiskCoverageSnapshot> activeDiskRefreshGate;
         private bool isShutdown;
 
         public string BackendName => "RuntimeBundle";
@@ -45,7 +48,10 @@ namespace Nova.VFS
         {
             PlayMode = options.PlayMode;
             var initializer = new VFSInitializer(storage);
-            VFSInitResult initResult = await initializer.InitializeAsync(options, ct);
+            VFSInitResult initResult = await initializer.InitializeAsync(
+                options,
+                ct,
+                onWeakOnlineDownloadManagerChanged: dlMgr => activeInitDownloadManager = dlMgr);
             Manifest = initResult.Manifest;
             IsFallbackOffline = initResult.IsFallbackOffline;
 
@@ -55,7 +61,12 @@ namespace Nova.VFS
                 : VFSPlayMode.Standalone;
             IRemoteFileSource runtimeRemote = runtimeDownloadMode == VFSPlayMode.Online ? options.RemoteFileSource : null;
 
-            downloadManager = new VFSDownloadManager(storage, runtimeRemote, runtimeDownloadMode, options.MaxConcurrentDownloads);
+            downloadManager = new VFSDownloadManager(
+                storage,
+                runtimeRemote,
+                runtimeDownloadMode,
+                options.MaxConcurrentDownloads,
+                onPackageCommitted: OnPackageDownloaded);
             resourceManager = new VFSResourceManager(Manifest, storage, downloadManager);
             IdleUnloadDelaySeconds = options.IdleUnloadDelaySeconds;
 
@@ -65,6 +76,9 @@ namespace Nova.VFS
             // 常驻着色器包默认自动加载；高级用法可在 InitOptions 设为 false 后由业务在 Loading 页手动调用 PreloadResidentShadersAsync
             if (options.AutoLoadResidentShaders)
                 await resourceManager.LoadResidentShadersAsync(options.WarmUpShaderVariants, ct);
+
+            if (VFSDiagnosticsTracker.IsActive)
+                RefreshDiskCoverageInBackground();
         }
 
         public UniTask PreloadResidentShadersAsync(bool warmUpVariants, CancellationToken ct) =>
@@ -148,12 +162,62 @@ namespace Nova.VFS
         public ulong GetPersistentCacheSizeBytes() =>
             storage.GetPersistentCacheSizeBytes();
 
+        public UniTask<VFSDiskCoverageSnapshot> RefreshDiskCoverageAsync(CancellationToken ct = default)
+        {
+            if (isShutdown || Manifest == null)
+                return UniTask.FromResult(VFSDiskCoverageSnapshot.Empty);
+
+            VFSSharedAsyncGate<VFSDiskCoverageSnapshot> gate = activeDiskRefreshGate;
+            if (gate == null)
+            {
+                gate = new VFSSharedAsyncGate<VFSDiskCoverageSnapshot>();
+                activeDiskRefreshGate = gate;
+                RunDiskCoverageRefreshSingleFlightAsync(gate).Forget();
+            }
+
+            return gate.WaitAsync(ct);
+        }
+
+        private async UniTaskVoid RunDiskCoverageRefreshSingleFlightAsync(VFSSharedAsyncGate<VFSDiskCoverageSnapshot> gate)
+        {
+            VFSDiskCoverageSnapshot result = VFSDiskCoverageSnapshot.Empty;
+            Exception failure = null;
+            try
+            {
+                VFSManifest targetManifest = Manifest;
+                if (!isShutdown && targetManifest != null)
+                {
+                    List<string> loadedNames = resourceManager != null ? resourceManager.CollectLoadedPackageNames() : null;
+                    result = await storage.ComputeDiskCoverageAsync(targetManifest, loadedNames, CancellationToken.None);
+                    if (!isShutdown && ReferenceEquals(Manifest, targetManifest))
+                        cachedDiskCoverage = result;
+                }
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+            finally
+            {
+                if (ReferenceEquals(activeDiskRefreshGate, gate))
+                    activeDiskRefreshGate = null;
+            }
+
+            if (failure != null && !isShutdown)
+                gate.Fail(failure);
+            else
+                gate.Complete(result);
+        }
+
         public async UniTask ClearUnusedCacheAsync()
         {
             HashSet<string> protectedFiles = resourceManager.GetProtectedPackageFileNames();
             downloadManager?.CollectInFlightPackageFileNames(protectedFiles);
             VFSManifest activeManifest = Manifest;
             await UniTask.RunOnThreadPool(() => storage.CleanUnusedPersistentFiles(activeManifest, protectedFiles));
+            VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Info, "Cache", "已执行 ClearUnusedCacheAsync 清理过期持久化缓存");
+            if (VFSDiagnosticsTracker.IsActive)
+                RefreshDiskCoverageInBackground();
         }
 
         public async UniTask ClearAllCacheAsync()
@@ -165,26 +229,83 @@ namespace Nova.VFS
             try
             {
                 await UniTask.RunOnThreadPool(() => storage.ClearAllPersistentCache(protectedFiles));
+                VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Info, "Cache", "已执行 ClearAllCacheAsync 清空未锁定持久化缓存");
             }
             finally
             {
                 downloadManager?.EndCacheClearBarrier();
             }
+
+            if (VFSDiagnosticsTracker.IsActive)
+                RefreshDiskCoverageInBackground();
         }
 
-        public VFSRuntimeSnapshot CaptureSnapshot() =>
-            resourceManager.CaptureSnapshot(BackendName, PlayMode);
+        public VFSRuntimeSnapshot CaptureSnapshot()
+        {
+            VFSDownloadStateSnapshot dlSnapshot = downloadManager != null
+                ? downloadManager.CaptureSnapshot()
+                : activeInitDownloadManager != null
+                    ? activeInitDownloadManager.CaptureSnapshot()
+                    : VFSDownloadStateSnapshot.Empty;
+
+            if (resourceManager == null)
+            {
+                return new VFSRuntimeSnapshot(
+                    isInitialized: false,
+                    backendName: BackendName,
+                    playMode: PlayMode,
+                    appVersion: VFSPaths.CurrentAppVersion,
+                    manifestVersion: Manifest?.Version ?? string.Empty,
+                    isFallbackOffline: IsFallbackOffline,
+                    idleUnloadDelaySeconds: 0f,
+                    isDiagnosticsActive: VFSDiagnosticsTracker.IsActive,
+                    hasBaseline: VFSDiagnosticsTracker.HasBaseline,
+                    packages: Array.Empty<VFSPackageSnapshot>(),
+                    assets: Array.Empty<VFSAssetSnapshot>(),
+                    scenes: Array.Empty<VFSSceneSnapshot>(),
+                    handles: VFSDiagnosticsTracker.CaptureHandleSnapshots(Time.realtimeSinceStartup),
+                    downloads: dlSnapshot,
+                    diskCoverage: cachedDiskCoverage,
+                    recentEvents: VFSDiagnosticsTracker.CaptureRecentEvents());
+            }
+
+            return resourceManager.CaptureSnapshot(
+                BackendName,
+                PlayMode,
+                IsFallbackOffline,
+                dlSnapshot,
+                cachedDiskCoverage);
+        }
 
         public void Shutdown()
         {
             isShutdown = true;
             StopIdleUnloadAutoLoop();
+            activeInitDownloadManager = null;
             downloadManager?.Shutdown();
             resourceManager?.Shutdown();
             storage?.FlushVerifiedCache();
             downloadManager = null;
             resourceManager = null;
             Manifest = null;
+            VFSSharedAsyncGate<VFSDiskCoverageSnapshot> pendingDiskGate = activeDiskRefreshGate;
+            activeDiskRefreshGate = null;
+            pendingDiskGate?.Complete(VFSDiskCoverageSnapshot.Empty);
+            cachedDiskCoverage = VFSDiskCoverageSnapshot.Empty;
+        }
+
+        private void OnPackageDownloaded()
+        {
+            if (VFSDiagnosticsTracker.IsActive)
+                RefreshDiskCoverageInBackground();
+        }
+
+        private void RefreshDiskCoverageInBackground()
+        {
+            if (activeDiskRefreshGate != null || isShutdown || Manifest == null)
+                return;
+
+            RefreshDiskCoverageAsync().Forget();
         }
 
         private void SyncIdleUnloadAutoLoop(float delaySeconds, bool restartIfRunning = false)

@@ -15,6 +15,7 @@ namespace Nova.VFS
     {
         private sealed class SharedDownloadTask
         {
+            public readonly VFSPackageInfo Package;
             public readonly CancellationTokenSource SharedCts = new CancellationTokenSource();
             public readonly List<IProgress<ulong>> ProgressListeners = new List<IProgress<ulong>>();
             public readonly VFSSharedAsyncGate<string> Gate = new VFSSharedAsyncGate<string>();
@@ -22,17 +23,24 @@ namespace Nova.VFS
             public ulong LatestDownloadedBytes;
             public bool IsCanceling;
             public bool IsCompleted;
+
+            public SharedDownloadTask(VFSPackageInfo package)
+            {
+                Package = package;
+            }
         }
 
         private readonly IFileStorage storage;
         private readonly IRemoteFileSource remoteSource;
         private readonly VFSPlayMode playMode;
         private readonly int maxBatchConcurrency;
+        private readonly Action onPackageCommitted;
         private readonly Dictionary<string, SharedDownloadTask> inFlight =
             new Dictionary<string, SharedDownloadTask>(StringComparer.OrdinalIgnoreCase);
         private readonly List<VFSDownloadHandle> activeBatchHandles = new List<VFSDownloadHandle>();
         private VFSSharedAsyncGate clearCacheGate;
         private int activeClearCacheCount;
+        private int nextBatchId;
 
         private bool isShutdown;
 
@@ -43,12 +51,14 @@ namespace Nova.VFS
             IFileStorage storage,
             IRemoteFileSource remoteSource,
             VFSPlayMode playMode,
-            int maxBatchConcurrency = 4)
+            int maxBatchConcurrency = 4,
+            Action onPackageCommitted = null)
         {
             this.storage = storage ?? throw new ArgumentNullException(nameof(storage));
             this.remoteSource = remoteSource;
             this.playMode = playMode;
             this.maxBatchConcurrency = Math.Max(1, maxBatchConcurrency);
+            this.onPackageCommitted = onPackageCommitted;
         }
 
         public async UniTask<string> EnsurePackageLocalAsync(
@@ -80,6 +90,10 @@ namespace Nova.VFS
                     string buildInPath = VFSPaths.GetBuildInPackagePath(package.FileName);
                     if (File.Exists(buildInPath) && (ulong)new FileInfo(buildInPath).Length == package.Size)
                     {
+                        VFSDiagnosticsTracker.RecordEvent(
+                            VFSDiagnosticEventLevel.Warning,
+                            "Package",
+                            $"持久化包校验失败，已回退随包副本: {package.PackageName}");
                         downloadedBytesProgress?.Report(package.Size);
                         return buildInPath;
                     }
@@ -122,7 +136,7 @@ namespace Nova.VFS
             // 2. 加入或创建共享下载任务
             if (!inFlight.TryGetValue(package.FileName, out SharedDownloadTask shared))
             {
-                shared = new SharedDownloadTask();
+                shared = new SharedDownloadTask(package);
                 inFlight.Add(package.FileName, shared);
                 ExecuteSharedDownloadAsync(package, shared).Forget();
             }
@@ -203,9 +217,72 @@ namespace Nova.VFS
             if (isShutdown)
                 return false;
 
+            handle.BatchId = ++nextBatchId;
             activeBatchHandles.Add(handle);
             handle.Completed += h => activeBatchHandles.Remove(h);
             return true;
+        }
+
+        public VFSDownloadStateSnapshot CaptureSnapshot()
+        {
+            double totalSpeed = 0d;
+            VFSDownloadBatchSnapshot[] batchSnapshots;
+            if (activeBatchHandles.Count > 0)
+            {
+                batchSnapshots = new VFSDownloadBatchSnapshot[activeBatchHandles.Count];
+                for (int i = 0; i < activeBatchHandles.Count; i++)
+                {
+                    VFSDownloadHandle b = activeBatchHandles[i];
+                    double speed = b.SpeedBytesPerSecond;
+                    totalSpeed += speed;
+                    batchSnapshots[i] = new VFSDownloadBatchSnapshot(
+                        b.BatchId,
+                        b.Status,
+                        b.IsPaused,
+                        b.CompletedCount,
+                        b.TotalCount,
+                        b.DownloadedBytes,
+                        b.TotalBytes,
+                        b.Progress,
+                        speed);
+                }
+            }
+            else
+            {
+                batchSnapshots = Array.Empty<VFSDownloadBatchSnapshot>();
+            }
+
+            List<VFSDownloadPackageSnapshot> pkgSnapshots = null;
+            bool rangeSupported = SupportsRangeResume;
+            foreach (KeyValuePair<string, SharedDownloadTask> kvp in inFlight)
+            {
+                SharedDownloadTask task = kvp.Value;
+                if (task.IsCompleted || task.Package == null)
+                    continue;
+
+                if (pkgSnapshots == null)
+                    pkgSnapshots = new List<VFSDownloadPackageSnapshot>(inFlight.Count);
+
+                ulong totalBytes = task.Package.Size;
+                ulong dlBytes = Math.Min(task.LatestDownloadedBytes, totalBytes);
+                float progress = totalBytes > 0 ? Math.Min(1f, (float)((double)dlBytes / totalBytes)) : 0f;
+                pkgSnapshots.Add(new VFSDownloadPackageSnapshot(
+                    task.Package.PackageName,
+                    task.Package.FileName,
+                    dlBytes,
+                    totalBytes,
+                    progress,
+                    task.ConsumerCount,
+                    task.IsCanceling,
+                    rangeSupported));
+            }
+
+            return new VFSDownloadStateSnapshot(
+                canDownload: CanDownload,
+                supportsRangeResume: rangeSupported,
+                totalSpeedBytesPerSecond: totalSpeed,
+                batches: batchSnapshots,
+                inFlightPackages: pkgSnapshots != null ? (IReadOnlyList<VFSDownloadPackageSnapshot>)pkgSnapshots : Array.Empty<VFSDownloadPackageSnapshot>());
         }
 
         public void BeginCacheClearBarrier()
@@ -286,10 +363,18 @@ namespace Nova.VFS
 
                 await remoteSource.DownloadPackageAsync(package, tempPath, sharedProgress, shared.SharedCts.Token);
                 finalPath = await storage.CommitDownloadedPackageAsync(package, tempPath, shared.SharedCts.Token);
+                onPackageCommitted?.Invoke();
             }
             catch (Exception ex)
             {
                 failure = ex;
+                if (!(ex is OperationCanceledException))
+                {
+                    VFSDiagnosticsTracker.RecordEvent(
+                        VFSDiagnosticEventLevel.Error,
+                        "Download",
+                        $"下载失败 [{package.PackageName}]: {ex.Message}");
+                }
             }
             finally
             {

@@ -97,6 +97,14 @@ namespace Nova.VFS
         ulong GetPersistentCacheSizeBytes();
 
         /// <summary>
+        /// 在后台线程异步统计当前清单的本地磁盘覆盖率（随包 / 持久化 / 缺失）及持久化缓存可清理空间。
+        /// </summary>
+        UniTask<VFSDiskCoverageSnapshot> ComputeDiskCoverageAsync(
+            VFSManifest manifest,
+            IReadOnlyCollection<string> loadedPackageNames = null,
+            CancellationToken ct = default);
+
+        /// <summary>
         /// 清理持久化缓存目录中未被当前句柄持有的全部缓存包、临时下载文件及清单。
         /// </summary>
         void ClearAllPersistentCache(System.Collections.Generic.HashSet<string> protectedPackageFileNames = null);

@@ -13,6 +13,7 @@ namespace Nova.VFS
     public static class VirtualFileSystem
     {
         private static IVFSBackend activeBackend;
+        private static IVFSBackend initializingBackend;
         private static bool isInitializing;
         private static CancellationTokenSource initCts;
         private static bool logLoadErrors;
@@ -82,6 +83,7 @@ namespace Nova.VFS
             isInitializing = true;
             initCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             IVFSBackend pending = null;
+            bool monitorEnabledBeforeInit = VFSRuntimeMonitor.IsEnabled;
 
             try
             {
@@ -104,15 +106,20 @@ namespace Nova.VFS
 
                 await CompleteInitializationAsync(pending, options, initCts.Token);
             }
-            catch
+            catch (Exception ex)
             {
+                VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Error, "Init", $"初始化失败: {ex.Message}");
+                initializingBackend = null;
                 pending?.Shutdown();
                 logLoadErrors = false;
                 idleUnloadDelaySeconds = 0f;
+                if (!monitorEnabledBeforeInit)
+                    VFSRuntimeMonitor.Shutdown();
                 throw;
             }
             finally
             {
+                initializingBackend = null;
                 initCts?.Dispose();
                 initCts = null;
                 isInitializing = false;
@@ -143,6 +150,7 @@ namespace Nova.VFS
             isInitializing = true;
             initCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             IVFSBackend pending = null;
+            bool monitorEnabledBeforeInit = VFSRuntimeMonitor.IsEnabled;
 
             try
             {
@@ -157,15 +165,20 @@ namespace Nova.VFS
 
                 await CompleteInitializationAsync(pending, options, initCts.Token);
             }
-            catch
+            catch (Exception ex)
             {
+                VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Error, "Init", $"初始化失败: {ex.Message}");
+                initializingBackend = null;
                 pending?.Shutdown();
                 logLoadErrors = false;
                 idleUnloadDelaySeconds = 0f;
+                if (!monitorEnabledBeforeInit)
+                    VFSRuntimeMonitor.Shutdown();
                 throw;
             }
             finally
             {
+                initializingBackend = null;
                 initCts?.Dispose();
                 initCts = null;
                 isInitializing = false;
@@ -179,9 +192,28 @@ namespace Nova.VFS
         {
             logLoadErrors = options.LogLoadErrors;
             idleUnloadDelaySeconds = Math.Max(0f, options.IdleUnloadDelaySeconds);
+            initializingBackend = pending;
+
+            // 前置激活诊断与监控：确保初始化阶段的 WeakOnline 热更、回退与常驻包加载从第 0 帧即被记录
+            if (options.EnableRuntimeMonitor && !VFSRuntimeMonitor.IsEnabled)
+                VFSRuntimeMonitor.Configure(true);
+
+            float startRealtime = Time.realtimeSinceStartup;
+            VFSDiagnosticsTracker.RecordEvent(
+                VFSDiagnosticEventLevel.Info,
+                "Init",
+                $"开始初始化 ({pending.BackendName}, Mode={options.PlayMode})");
+
             await pending.InitializeAsync(options, ct);
             activeBackend = pending;
-            VFSRuntimeMonitor.Configure(options.EnableRuntimeMonitor);
+            initializingBackend = null;
+
+            float elapsedMs = Math.Max(0f, (Time.realtimeSinceStartup - startRealtime) * 1000f);
+            string fallbackNote = pending.IsFallbackOffline ? " [FallbackOffline]" : string.Empty;
+            VFSDiagnosticsTracker.RecordEvent(
+                pending.IsFallbackOffline ? VFSDiagnosticEventLevel.Warning : VFSDiagnosticEventLevel.Info,
+                "Init",
+                $"初始化完成: {pending.BackendName} / {pending.PlayMode}{fallbackNote} / Ver={pending.Manifest?.Version ?? "-"} ({elapsedMs:0} ms)");
         }
 
         /// <summary>
@@ -717,6 +749,12 @@ namespace Nova.VFS
         public static ulong GetPersistentCacheSizeBytes() =>
             activeBackend != null ? activeBackend.GetPersistentCacheSizeBytes() : 0UL;
 
+        /// <summary>
+        /// 在后台线程异步刷新当前清单的本地磁盘覆盖率统计（随包 / 持久化 / 缺失 / 可清理空间），不阻塞主线程。
+        /// </summary>
+        public static UniTask<VFSDiskCoverageSnapshot> RefreshDiskCoverageAsync(CancellationToken ct = default) =>
+            activeBackend != null ? activeBackend.RefreshDiskCoverageAsync(ct) : UniTask.FromResult(VFSDiskCoverageSnapshot.Empty);
+
         public static UniTask ClearUnusedCacheAsync() =>
             Backend.ClearUnusedCacheAsync();
 
@@ -725,19 +763,29 @@ namespace Nova.VFS
 
         public static VFSRuntimeSnapshot CaptureDiagnosticsSnapshot()
         {
-            if (activeBackend == null)
-            {
-                return new VFSRuntimeSnapshot(
-                    false,
-                    "Uninitialized",
-                    VFSPlayMode.Standalone,
-                    string.Empty,
-                    Array.Empty<VFSPackageSnapshot>(),
-                    Array.Empty<VFSAssetSnapshot>(),
-                    Array.Empty<VFSSceneSnapshot>());
-            }
+            if (activeBackend != null)
+                return activeBackend.CaptureSnapshot();
 
-            return activeBackend.CaptureSnapshot();
+            if (initializingBackend != null)
+                return initializingBackend.CaptureSnapshot();
+
+            return new VFSRuntimeSnapshot(
+                isInitialized: false,
+                backendName: "Uninitialized",
+                playMode: VFSPlayMode.Standalone,
+                appVersion: VFSPaths.CurrentAppVersion,
+                manifestVersion: string.Empty,
+                isFallbackOffline: false,
+                idleUnloadDelaySeconds: idleUnloadDelaySeconds,
+                isDiagnosticsActive: VFSDiagnosticsTracker.IsActive,
+                hasBaseline: VFSDiagnosticsTracker.HasBaseline,
+                packages: Array.Empty<VFSPackageSnapshot>(),
+                assets: Array.Empty<VFSAssetSnapshot>(),
+                scenes: Array.Empty<VFSSceneSnapshot>(),
+                handles: VFSDiagnosticsTracker.CaptureHandleSnapshots(Time.realtimeSinceStartup),
+                downloads: VFSDownloadStateSnapshot.Empty,
+                diskCoverage: VFSDiskCoverageSnapshot.Empty,
+                recentEvents: VFSDiagnosticsTracker.CaptureRecentEvents());
         }
 
         public static void Shutdown()
@@ -747,9 +795,11 @@ namespace Nova.VFS
 
             IVFSBackend current = activeBackend;
             activeBackend = null;
+            initializingBackend = null;
             logLoadErrors = false;
             idleUnloadDelaySeconds = 0f;
             VFSRuntimeMonitor.Shutdown();
+            VFSDiagnosticsTracker.ResetAll();
             current?.Shutdown();
         }
 
@@ -1089,6 +1139,7 @@ namespace Nova.VFS
             if (releaser == null)
                 releaser = instance.AddComponent<VFSInstanceReleaser>();
             releaser.Initialize(guid, state, generation);
+            VFSDiagnosticsTracker.UpgradeHandleToInstance(state, generation, instance, VFSHandleOperationKind.Instantiate, guid);
         }
 
         private static bool TryResolveByPath(string vfsPath, out VFSAssetInfo info, out string error) =>

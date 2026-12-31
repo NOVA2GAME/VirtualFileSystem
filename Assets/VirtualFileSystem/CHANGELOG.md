@@ -5,6 +5,22 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2027-01-01
+
+### Added
+- **运行时四维全景状态快照（`VFSRuntimeSnapshot`）**：
+  - **内存态增强**：`VFSPackageSnapshot` 新增包来源（`BuildIn` / `Persistent` / `Editor`）、零引用空闲时长与距自动卸载剩余时间，以及**反向持有链 `HeldBy`**（`Resident` / `Asset:<path> (Ref:N)` / `Scene:<path>`）；仅统计精确 `.pkg` 体积与计数，保障 Editor / Dev / Release 三端口径一致。
+  - **轻量 Basic 句柄追踪与泄漏基线 Diff**：新增内部 `VFSDiagnosticsTracker` 与 `VFSHandleSnapshot`（记录操作类型、同步/异步、目标类型、存活时长、托管实例 `GameObject` 名称/激活态及 `IsNewSinceBaseline` 标记，不采集 `StackTrace` 极致控开销）；`VFSRuntimeMonitor` 新增 `MarkBaseline()`、`ClearBaseline()`、`ClearEvents()` 与 `HasBaseline`，同时兼容真实 AB 后端与 Editor 模拟后端。
+  - **后台异步磁盘覆盖率统计**：`IFileStorage` / `WindowsFileStorage` 新增 `ComputeDiskCoverageAsync`，公开 `VirtualFileSystem.RefreshDiskCoverageAsync()`；在后台线程池单飞去重计算清单包本地分布（随包 / 持久化 / 缺失）与持久化空间拆解（总占用 / 活跃清单包 / 可清理旧缓存与 `.download` 断点），彻底消除原 Monitor 主线程扫盘卡顿。
+  - **在途下载快照与运行健康流水**：`VFSDownloadManager` 输出活跃批次与在途单包明细（含 Range 206 / Stream 200 模式与共享消费者数，并覆盖 `WeakOnline` 启动更新期）；新增固定容量环形缓冲 `VFSDiagnosticEvent` 记录初始化、加载失败、坏包回退、误克隆自愈与回收事件。
+- **深色现代 DevTools 风格游戏内监控面板（`VFSRuntimeMonitor`）**：
+  - 纯代码 9-slice 圆角自绘纹理与深灰蓝配色（零外部资源依赖，关闭或销毁时统一释放纹理保持关闭态绝对零开销）；
+  - 折叠态为顶部紧凑深色状态胶囊（精确测宽、支持实时下载速率与错误红点提示）；展开态提供等宽三联 KPI 概览卡（内存 / 磁盘分段进度条 / 下载）与 5 个功能页签（`Packages` 双向展开与空闲倒计时、`Handles & Assets` 基线 Diff 筛选、`Disk` 分布与可清理拆解、`Downloads` 批次与单包进度条、`Scenes & Log` 活跃场景与分级流水），内置 200 行大表分页与窗口自由拖动缩放。
+- **自动化回归测试与契约覆盖**：新增 `VFSObservabilityPlayModeTests`（5 条 PlayMode 用例，覆盖关闭零追踪、启动前置捕获、基线 Diff、并发单飞磁盘覆盖率与可清理空间统计、在途共享下载快照及失败句柄零泄漏），并同步扩充 `Tools/Test-VFSSource.ps1` Editor + Player 双端 10/10 API 契约校验。
+
+### Changed
+- **Monitor 启动前置联动**：`VirtualFileSystem` 初始化时若配置 `<EnableRuntimeMonitor>true</EnableRuntimeMonitor>`（或调用方提前开启 Monitor），将在 `pending.InitializeAsync(...)` 执行前即激活追踪与流水记录，确保启动阶段热更、回退与常驻包加载从第 0 帧完整可见；关闭 Monitor 或 `Shutdown()` 时即刻清空追踪表与流水缓冲。
+
 ## [1.4.0] - 2026-12-29
 
 ### Added

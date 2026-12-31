@@ -15,6 +15,7 @@ namespace Nova.VFS
         private static readonly Stack<HandleState> Pool = new Stack<HandleState>(64);
 
         private int generation = 1;
+        private long trackingId;
         private bool returnToPoolOnRelease = true;
         private Action onRelease;
         private Action onCancel;
@@ -25,6 +26,7 @@ namespace Nova.VFS
         private event Action completedInternal;
 
         public int Generation => generation;
+        public long TrackingId => trackingId;
         public VFSStatus Status { get; private set; }
         public string Error { get; private set; }
         public UnityEngine.Object AssetResult { get; private set; }
@@ -65,6 +67,7 @@ namespace Nova.VFS
             bool returnToPool = true)
         {
             HandleState state = Pool.Count > 0 ? Pool.Pop() : new HandleState();
+            state.trackingId = 0;
             state.IsReleased = false;
             state.returnToPoolOnRelease = returnToPool;
             state.Status = VFSStatus.Loading;
@@ -191,6 +194,21 @@ namespace Nova.VFS
             CompleteAndNotify();
         }
 
+        public void SetTrackingId(long id)
+        {
+            trackingId = id;
+        }
+
+        private void UntrackIfNeeded()
+        {
+            long id = trackingId;
+            if (id > 0)
+            {
+                trackingId = 0;
+                VFSDiagnosticsTracker.UntrackHandle(id);
+            }
+        }
+
         public void MarkFailed(string error)
         {
             if (IsReleased || IsDone)
@@ -198,6 +216,8 @@ namespace Nova.VFS
 
             Error = string.IsNullOrEmpty(error) ? "资源加载失败。" : error;
             Status = VFSStatus.Failed;
+            UntrackIfNeeded();
+            VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Error, "Load", Error);
             VirtualFileSystem.LogLoadErrorIfEnabled(Error);
             CompleteAndNotify();
         }
@@ -209,6 +229,7 @@ namespace Nova.VFS
 
             Error = string.IsNullOrEmpty(reason) ? "资源加载已取消。" : reason;
             Status = VFSStatus.Canceled;
+            UntrackIfNeeded();
             CompleteAndNotify();
         }
 
@@ -269,6 +290,7 @@ namespace Nova.VFS
 
             IsReleased = true;
             generation = generation == int.MaxValue ? 1 : generation + 1;
+            UntrackIfNeeded();
 
             Action release = onRelease;
             onRelease = null;

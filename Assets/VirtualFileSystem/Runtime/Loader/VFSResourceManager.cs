@@ -131,17 +131,19 @@ namespace Nova.VFS
             {
                 assetEntry.RefCount++;
                 HandleState cached = CreateRawHandleState(assetEntry);
+                VFSDiagnosticsTracker.TrackHandle(cached, cached.Generation, VFSHandleOperationKind.LoadRawFile, isAsync: false, info.VfsPath, info.PackageName, "RawFile");
                 return new RawAssetHandle(cached, cached.Generation);
             }
 
             if (!manifest.TryGetPackage(info.PackageName, out VFSPackageInfo pkgInfo))
                 return FailedRawSync($"未找到 RawFile 对应的资源包: {info.PackageName}");
 
-            if (!packageStore.TryResolveAndVerifyLocalPackageSync(pkgInfo, $"RawFile '{info.VfsPath}'", out string localPath, out string resolveError))
+            if (!packageStore.TryResolveAndVerifyLocalPackageSync(pkgInfo, $"RawFile '{info.VfsPath}'", out string localPath, out VFSPackageSource source, out string resolveError))
                 return FailedRawSync(resolveError);
 
             VFSPackageEntry pkgEntry = packageStore.GetOrCreatePackageEntry(pkgInfo);
             pkgEntry.LocalFilePath = localPath;
+            pkgEntry.Source = source;
             pkgEntry.Status = VFSStatus.Succeed;
             pkgEntry.Error = null;
 
@@ -153,6 +155,7 @@ namespace Nova.VFS
             assetEntry.RefCount++;
 
             HandleState state = CreateRawHandleState(assetEntry);
+            VFSDiagnosticsTracker.TrackHandle(state, state.Generation, VFSHandleOperationKind.LoadRawFile, isAsync: false, info.VfsPath, info.PackageName, "RawFile");
             return new RawAssetHandle(state, state.Generation);
         }
 
@@ -193,10 +196,15 @@ namespace Nova.VFS
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
 
             AssetEntry assetEntry = GetOrCreateAssetEntry(info, assetType, subAssetName);
+            VFSHandleOperationKind opKind = string.IsNullOrEmpty(subAssetName)
+                ? VFSHandleOperationKind.LoadAsset
+                : VFSHandleOperationKind.LoadSubAsset;
             if (IsAssetEntryReady(assetEntry, AssetLoadMode.SingleAsset))
             {
                 assetEntry.RefCount++;
-                return HandleState.CreateImmediateAssetSuccess(assetEntry.LoadedAsset, () => ReleaseAssetRef(assetEntry));
+                HandleState cached = HandleState.CreateImmediateAssetSuccess(assetEntry.LoadedAsset, () => ReleaseAssetRef(assetEntry));
+                VFSDiagnosticsTracker.TrackHandle(cached, cached.Generation, opKind, isAsync: false, info.VfsPath, info.PackageName, assetType?.Name);
+                return cached;
             }
 
             if (!packageStore.TryLoadPackageChainSync(info.PackageName, out List<VFSPackageEntry> chain, out string error))
@@ -220,7 +228,9 @@ namespace Nova.VFS
                 assetEntry.LoadProgress = 1f;
                 assetEntry.Error = null;
                 assetEntry.RefCount++;
-                return HandleState.CreateImmediateAssetSuccess(obj, () => ReleaseAssetRef(assetEntry));
+                HandleState created = HandleState.CreateImmediateAssetSuccess(obj, () => ReleaseAssetRef(assetEntry));
+                VFSDiagnosticsTracker.TrackHandle(created, created.Generation, opKind, isAsync: false, info.VfsPath, info.PackageName, assetType?.Name);
+                return created;
             }
             catch (Exception ex)
             {
@@ -241,7 +251,9 @@ namespace Nova.VFS
             if (IsAssetEntryReady(assetEntry, AssetLoadMode.AllSubAssets))
             {
                 assetEntry.RefCount++;
-                return HandleState.CreateImmediateSubAssetsSuccess(assetEntry.LoadedSubAssets, () => ReleaseAssetRef(assetEntry));
+                HandleState cached = HandleState.CreateImmediateSubAssetsSuccess(assetEntry.LoadedSubAssets, () => ReleaseAssetRef(assetEntry));
+                VFSDiagnosticsTracker.TrackHandle(cached, cached.Generation, VFSHandleOperationKind.LoadAllSubAssets, isAsync: false, info.VfsPath, info.PackageName, assetType?.Name);
+                return cached;
             }
 
             if (!packageStore.TryLoadPackageChainSync(info.PackageName, out List<VFSPackageEntry> chain, out string error))
@@ -261,7 +273,9 @@ namespace Nova.VFS
                 assetEntry.LoadProgress = 1f;
                 assetEntry.Error = null;
                 assetEntry.RefCount++;
-                return HandleState.CreateImmediateSubAssetsSuccess(matched, () => ReleaseAssetRef(assetEntry));
+                HandleState created = HandleState.CreateImmediateSubAssetsSuccess(matched, () => ReleaseAssetRef(assetEntry));
+                VFSDiagnosticsTracker.TrackHandle(created, created.Generation, VFSHandleOperationKind.LoadAllSubAssets, isAsync: false, info.VfsPath, info.PackageName, assetType?.Name);
+                return created;
             }
             catch (Exception ex)
             {
@@ -330,8 +344,20 @@ namespace Nova.VFS
 
             assetEntry.RefCount++;
 
+            VFSHandleOperationKind opKind = mode switch
+            {
+                AssetLoadMode.RawFile => VFSHandleOperationKind.LoadRawFile,
+                AssetLoadMode.AllSubAssets => VFSHandleOperationKind.LoadAllSubAssets,
+                _ => string.IsNullOrEmpty(subAssetName) ? VFSHandleOperationKind.LoadAsset : VFSHandleOperationKind.LoadSubAsset
+            };
+            string targetTypeName = mode == AssetLoadMode.RawFile ? "RawFile" : assetType?.Name;
+
             if (IsAssetEntryReady(assetEntry, mode))
-                return CreateImmediateSuccessState(assetEntry, mode);
+            {
+                HandleState cached = CreateImmediateSuccessState(assetEntry, mode);
+                VFSDiagnosticsTracker.TrackHandle(cached, cached.Generation, opKind, isAsync: true, info.VfsPath, info.PackageName, targetTypeName);
+                return cached;
+            }
 
             // consumerCts 严格由 AwaitAssetForConsumerAsync 的 finally 唯一负责 Dispose：
             // - Cancel() 后未调用 Release() 也能立即回收 CTS；
@@ -377,6 +403,7 @@ namespace Nova.VFS
                 progressCallback: () => assetEntry.LoadProgress);
 
             int gen = state.Generation;
+            VFSDiagnosticsTracker.TrackHandle(state, gen, opKind, isAsync: true, info.VfsPath, info.PackageName, targetTypeName);
             AwaitAssetForConsumerAsync(
                 info,
                 mode,
@@ -691,7 +718,9 @@ namespace Nova.VFS
         public async UniTask UnloadUnusedAsync(bool unloadUnityUnusedAssets)
         {
             RemoveUnusedAssets();
-            packageStore.UnloadZeroRefPackages(minIdleSeconds: 0f, currentTime: Time.realtimeSinceStartup);
+            int unloaded = packageStore.UnloadZeroRefPackages(minIdleSeconds: 0f, currentTime: Time.realtimeSinceStartup);
+            if (unloaded > 0)
+                VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Info, "Unload", $"主动卸载回收了 {unloaded} 个零引用资源包");
 
             if (unloadUnityUnusedAssets)
                 await Resources.UnloadUnusedAssets();
@@ -703,12 +732,25 @@ namespace Nova.VFS
                 return;
 
             RemoveUnusedAssets();
-            packageStore.UnloadZeroRefPackages(IdleUnloadDelaySeconds, currentRealtimeSeconds);
+            int unloaded = packageStore.UnloadZeroRefPackages(IdleUnloadDelaySeconds, currentRealtimeSeconds);
+            if (unloaded > 0)
+                VFSDiagnosticsTracker.RecordEvent(VFSDiagnosticEventLevel.Info, "Unload", $"空闲自动卸载回收了 {unloaded} 个零引用资源包");
         }
 
-        public VFSRuntimeSnapshot CaptureSnapshot(string backendName, VFSPlayMode playMode)
+        public List<string> CollectLoadedPackageNames() =>
+            packageStore.CollectLoadedPackageNames();
+
+        public VFSRuntimeSnapshot CaptureSnapshot(
+            string backendName,
+            VFSPlayMode playMode,
+            bool isFallbackOffline,
+            VFSDownloadStateSnapshot downloadSnapshot,
+            VFSDiskCoverageSnapshot diskCoverage)
         {
+            float now = Time.realtimeSinceStartup;
             var assetSnapshots = new List<VFSAssetSnapshot>(assets.Count);
+            var reverseHolders = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
             foreach (AssetEntry asset in assets.Values)
             {
                 assetSnapshots.Add(new VFSAssetSnapshot(
@@ -718,16 +760,42 @@ namespace Nova.VFS
                     asset.Info.PackageName,
                     asset.Status,
                     asset.RefCount));
+
+                if (asset.HeldPackages.Count > 0)
+                {
+                    string holderLabel = $"Asset:{asset.Info.VfsPath} (Ref:{asset.RefCount})";
+                    for (int i = 0; i < asset.HeldPackages.Count; i++)
+                    {
+                        string pkgName = asset.HeldPackages[i].Info.PackageName;
+                        if (!reverseHolders.TryGetValue(pkgName, out List<string> list))
+                        {
+                            list = new List<string>();
+                            reverseHolders.Add(pkgName, list);
+                        }
+                        list.Add(holderLabel);
+                    }
+                }
             }
+
+            sceneLoader.CollectPackageHolders(reverseHolders);
 
             return new VFSRuntimeSnapshot(
                 isInitialized: !isShutdown,
                 backendName: backendName,
                 playMode: playMode,
+                appVersion: manifest.AppVersion,
                 manifestVersion: manifest.Version,
-                packages: packageStore.CaptureSnapshots(),
+                isFallbackOffline: isFallbackOffline,
+                idleUnloadDelaySeconds: IdleUnloadDelaySeconds,
+                isDiagnosticsActive: VFSDiagnosticsTracker.IsActive,
+                hasBaseline: VFSDiagnosticsTracker.HasBaseline,
+                packages: packageStore.CaptureSnapshots(reverseHolders, IdleUnloadDelaySeconds, now),
                 assets: assetSnapshots,
-                scenes: sceneLoader.CaptureSnapshots());
+                scenes: sceneLoader.CaptureSnapshots(),
+                handles: VFSDiagnosticsTracker.CaptureHandleSnapshots(now),
+                downloads: downloadSnapshot ?? VFSDownloadStateSnapshot.Empty,
+                diskCoverage: diskCoverage ?? VFSDiskCoverageSnapshot.Empty,
+                recentEvents: VFSDiagnosticsTracker.CaptureRecentEvents());
         }
 
         public void Shutdown()

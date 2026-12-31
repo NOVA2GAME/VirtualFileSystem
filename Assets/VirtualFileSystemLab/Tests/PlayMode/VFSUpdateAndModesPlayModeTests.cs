@@ -1763,6 +1763,8 @@ namespace Nova.VFS.Tests.PlayMode
             public string GetTempDownloadPath(VFSPackageInfo package) => getTempPathOverride != null ? getTempPathOverride(package) : inner.GetTempDownloadPath(package);
             public void CleanUnusedPersistentFiles(VFSManifest activeManifest, HashSet<string> protectedPackageFileNames = null) => inner.CleanUnusedPersistentFiles(activeManifest, protectedPackageFileNames);
             public ulong GetPersistentCacheSizeBytes() => inner.GetPersistentCacheSizeBytes();
+            public UniTask<VFSDiskCoverageSnapshot> ComputeDiskCoverageAsync(VFSManifest manifest, IReadOnlyCollection<string> loadedPackageNames = null, CancellationToken ct = default) =>
+                inner.ComputeDiskCoverageAsync(manifest, loadedPackageNames, ct);
             public void ClearAllPersistentCache(HashSet<string> protectedPackageFileNames = null)
             {
                 if (clearAllOverride != null)

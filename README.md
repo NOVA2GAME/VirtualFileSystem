@@ -5,14 +5,14 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.4.0-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.5.0-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
 
 **面向 Unity 的轻量级虚拟文件系统与资源热更框架**
 <br />
-以虚拟目录树与 GUID 弱引用屏蔽 AssetBundle 复杂度；内置自动依赖分包、SBP 增量构建、全链路同构版本管理、XML 配置化无参启动、离线 / 弱联网 / 强联网三模式运行、自适应断点续传与游戏内运行时监控面板。
+以虚拟目录树与 GUID 弱引用屏蔽 AssetBundle 复杂度；内置自动依赖分包、SBP 增量构建、全链路同构版本管理、XML 配置化无参启动、离线 / 弱联网 / 强联网三模式运行、自适应断点续传与深色现代游戏内运行时全景监控面板。
 
 <p>
   <a href="#效果预览">效果预览</a> ·
@@ -38,24 +38,24 @@
     <td align="center" valign="top" width="50%">
       <img src="docs/media/browser-config.png" alt="VFS 虚拟目录树配置窗口" width="100%" />
       <br />
-      <sub><strong>虚拟目录树配置</strong>：多盘管理、物理引用目录、合包、三态 RawMode 与子资产展开</sub>
+      <sub><strong>虚拟目录树配置</strong>：多盘管理、物理引用目录、合包、三态 RawMode、子资产展开与双后端切换</sub>
     </td>
     <td align="center" valign="top" width="50%">
       <img src="docs/media/build-deploy.png" alt="VFS 构建与部署工作台" width="100%" />
       <br />
-      <sub><strong>构建与部署工作台</strong>：自主版本管理、差量导出、多应用历史排序与随包状态监控</sub>
+      <sub><strong>构建与部署工作台</strong>：自主版本管理、差量导出、多应用历史排序、随包状态监控与启动配置页签</sub>
     </td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%">
       <img src="docs/media/analysis-panel.png" alt="VFS 依赖与分包分析面板" width="100%" />
       <br />
-      <sub><strong>依赖与分包分析</strong>：分类筛选、4 色堆叠体积分布、强引用审计与上下游依赖跳转</sub>
+      <sub><strong>依赖与分包分析</strong>：分类筛选（含场景独占拆包）、4 色堆叠体积分布、强引用审计与虚拟滚动详情</sub>
     </td>
     <td align="center" valign="top" width="50%">
       <img src="docs/media/runtime-monitor.png" alt="游戏内运行时监控面板" width="100%" />
       <br />
-      <sub><strong>游戏内运行时监控</strong>：关闭态零开销，启用后点击顶部悬浮标题条展开，实时查包引用计数、依赖与缓存占用</sub>
+      <sub><strong>游戏内深色 DevTools 监控面板</strong>：关闭态零开销，启用后实时洞察内存反向持有、句柄泄漏基线 Diff、磁盘覆盖率、下载态与健康流水</sub>
     </td>
   </tr>
 </table>
@@ -68,8 +68,8 @@
 - **零配置自动分包与依赖分析**：基于 `Scriptable Build Pipeline (SBP)` 自动区分 `AssetBundle` / `SceneBundle` / `RawFile`；默认 `2MB` 共享大包独立、`512KB` 纯叶子 8 桶确定性哈希、**超大场景（独占内联 `≥64MB`）纯叶子自动二次拆分（`≥16MB` 单文件独立 / 场景内物理目录聚包 / `≥128MB` 超重目录拆 8 桶 / `<2MB` 碎目录留内联，零冗余零造环）**（支持通过 `VFSBuildPipeline.SetGroupingOptions` 调整参数）、Tarjan 资产真环合并、SCC 原子级 Bundle 破环与终态 DAG 强校验、内置/自定义 Shader 与 MonoScript 常驻分离、SBP `link.xml` 自动同步至 `Assets/VFS/Generated/link.xml`，以及首包强引用审计。
 - **全链路同构的业务自主版本控制**：构建仓库、远端 HTTP、随包目录（`StreamingAssets`）、持久化目录（`AssetFiles`）与导出包采用 **100% 同一套目录结构**（`version.txt + Manifest/<ResVersion>/ + Packages/*.pkg`）；支持跨全应用版本历史排序、全量/差量文件夹与 `.zip` 导出、删除版本 Fail-Closed 孤儿 `.pkg` 回收，以及修改 `version.txt` 秒级前进/回退。
 - **配置化无参启动，一份产物三模式自由切换**：业务层唯一公开初始化入口 `VirtualFileSystem.InitAsync(...)`，彻底解耦构建产物与启动策略；真实后端自动从 `StreamingAssets/Nova/vfs_config.xml` 读取 `Standalone`（纯离线）、`WeakOnline`（启动全量热更落盘并更新 `version.txt` + 运行期离线）或 `Online`（强一致 + 预下载 / 边玩边下，不覆写离线 `version.txt`），支持交付包免重出包现场改配置应急热更与幂等初始化；初始化绝不擅自删除本地旧包，清理时机完全交由业务掌控。
-- **现代异步 API 与自适应断点续传**：基于 `UniTask` 实现同步/异步句柄编译期彻底分离、同帧同步接管在途异步加载、预制体手动/托管双路径（激活态原生误克隆自愈并输出告警）、原生 `AllowSceneActivation` 场景加载与 `sceneUnloaded` 自动回收、空闲零引用包内置自动卸载（`IdleUnloadDelaySeconds`）；HTTP 下载默认 206 Range 分块续传，遇非 Range 服务端 `200` 大包即刻中止内存探测并降级低内存流式写盘，具备策略 X 跨上游共享包保护、暂停时长扣减速率与 Windows 杀毒软件短暂锁文件重试。
-- **双后端调试与游戏内无快捷键监控**：编辑器内一键切换 `AssetDatabase` 模拟（专注日常零打包开发，不依赖随包配置文件）与真实 AB/远端后端；内置纯 IMGUI 的游戏内 `VFSRuntimeMonitor`（无旧 Input 快捷键依赖，关闭态零 `OnGUI` 开销，启用后点击屏幕顶部悬浮标题条即可展开/收起）。
+- **现代异步 API 与自适应断点续传**：基于 `UniTask` 实现同步/异步句柄编译期彻底分离、同帧同步接管在途异步加载、预制体手动/托管双路径（含强类型组件 `Instantiate<T>`、激活态原生误克隆自愈告警）、原生 `AllowSceneActivation` 场景加载与 `sceneUnloaded` 自动回收、空闲零引用包内置自动卸载（`IdleUnloadDelaySeconds`）；HTTP 下载默认 206 Range 分块续传，遇非 Range 服务端 `200` 大包即刻中止内存探测并降级低内存流式写盘，具备跨上游共享下载消费者计数、暂停时长扣减速率与 Windows 杀毒软件短暂锁文件重试。
+- **双后端调试与深色现代全景监控面板**：编辑器内一键切换 `AssetDatabase` 模拟（专注日常零打包开发，不依赖随包配置文件）与真实 AB/远端后端；内置纯代码自绘的深色 DevTools 风格 `VFSRuntimeMonitor`（关闭态零开销、零追踪；启用后自动联动 Basic 句柄追踪、基线泄漏 Diff、包级反向持有链 `HeldBy`、后台异步磁盘覆盖率与可清理空间拆解、在途下载进度及健康事件流水，点击顶部悬浮胶囊即可展开并自由缩放）。
 
 ---
 
@@ -88,7 +88,7 @@ flowchart TD
 
     RtBack --> Init["VFSInitializer (Standalone / WeakOnline / Online)"]
     RtBack --> ResMgr["VFSResourceManager (资产缓存 / VFSPackageStore / VFSSceneLoader)"]
-    RtBack --> DlMgr["VFSDownloadManager (策略 X 消费者计数 / 暂停恢复)"]
+    RtBack --> DlMgr["VFSDownloadManager (共享下载消费者计数 / 暂停恢复)"]
 
     Init --> Manifest["VFSManifest (v1 二进制清单 + 双表 O1 索引)"]
     Init --> Storage["IFileStorage / WindowsFileStorage (AssetFiles > StreamingAssets, 校验缓存)"]
@@ -96,7 +96,7 @@ flowchart TD
 
     ResMgr --> Storage
     ResMgr --> DlMgr
-    ResMgr --> Monitor["VFSRuntimeMonitor (游戏内 IMGUI 悬浮标题条)"]
+    ResMgr --> Monitor["VFSRuntimeMonitor + VFSDiagnosticsTracker (深色 IMGUI 监控 / 句柄追踪)"]
     DlMgr --> Remote
     DlMgr --> Storage
 ```
@@ -144,10 +144,10 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 
 ```text
 # GitHub
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.4.0
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0
 
 # Gitee 镜像
-https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.4.0
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -157,7 +157,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.4.0"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0"
   }
 }
 ```
@@ -167,7 +167,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.4.0"
+    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0"
   }
 }
 ```
@@ -441,10 +441,16 @@ public class VFSUsageExamples : MonoBehaviour
         // 切大场景后按需卸载零引用 AssetBundle（不强制 GC.Collect）
         await VirtualFileSystem.UnloadUnusedAsync(unloadUnityUnusedAssets: false);
 
-        // 业务按需主动清理非当前版本引用的旧包与旧清单
+        // 业务按需主动清理非当前版本引用的旧包与旧清单，或后台异步查询本地磁盘覆盖率
         ulong cacheBytes = VirtualFileSystem.GetPersistentCacheSizeBytes();
-        Debug.Log($"当前持久化缓存: {VFSUtility.FormatBytes(cacheBytes)}");
+        VFSDiskCoverageSnapshot diskCov = await VirtualFileSystem.RefreshDiskCoverageAsync();
+        Debug.Log($"持久化缓存: {VFSUtility.FormatBytes(cacheBytes)}，清单本地就绪: {diskCov.LocalReadyPackages}/{diskCov.TotalManifestPackages}");
         await VirtualFileSystem.ClearUnusedCacheAsync();
+
+        // 句柄泄漏定位：切场景前后配合 Monitor 基线对比
+        VFSRuntimeMonitor.MarkBaseline();
+        VFSRuntimeSnapshot snap = VirtualFileSystem.CaptureDiagnosticsSnapshot();
+        Debug.Log($"已加载包: {snap.Packages.Count}，活跃句柄: {snap.Handles.Count}");
     }
 }
 ```
@@ -464,7 +470,7 @@ public class VFSUsageExamples : MonoBehaviour
   - 服务端目录路径为 `<BaseUrl>/Windows/<AppVersion>/`（当 `AppendPlatformAndAppVersion = true` 时自动拼接，与构建输出及导出目录 100% 同构，直接整体上传即可；若使用扁平单版本直链目录可将 `AppendPlatformAndAppVersion` 设为 `false`）。
   - 建议对 `version.txt` 配置 **`Cache-Control: no-cache`**（客户端请求也已内置时间戳防缓存参数与去 BOM 处理）。
   - 建议对 `Packages/*.pkg` 与 `Manifest/<ResVersion>/*` 开启长缓存，并启用 HTTP **`Accept-Ranges: bytes`**（206 断点续传）；若服务端不支持 Range，客户端会自动降级为低内存整包流式下载。
-- **游戏内排障**：在代码中调用 `VFSRuntimeMonitor.SetEnabled(true)`（或现场手工将 `vfs_config.xml` 中 `<EnableRuntimeMonitor>` 改为 `true` 重启）后，屏幕顶部会显示轻量悬浮标题条 **`Nova VFS Monitor`**，点击标题条即可展开完整监控窗口查看实时加载的包列表、引用计数、零引用包、场景列表与缓存占用；点击右上角 `X` 或调用 `Hide()` 折叠回标题条，调用 `SetEnabled(false)` 彻底关闭。
+- **游戏内全景排障**：在代码中调用 `VFSRuntimeMonitor.SetEnabled(true)`（或现场手工将 `vfs_config.xml` 中 `<EnableRuntimeMonitor>` 改为 `true` 重启，会在初始化前自动前置激活，从第 0 帧记录启动热更与回退事件）后，屏幕顶部会显示深色紧凑状态胶囊 **`Nova VFS`**，点击展开完整 DevTools 监控窗口（含三联 KPI 概览卡与 `Packages` / `Handles & Assets` / `Disk` / `Downloads` / `Scenes & Log` 五页签，支持反向持有链 `HeldBy` 溯源、句柄 `Mark Baseline / Only New` 泄漏定位、后台异步磁盘覆盖率与可清理空间拆解，以及右下角自由缩放）；点击右上角 `×` 或调用 `Hide()` 折叠回胶囊，调用 `SetEnabled(false)` 彻底关闭并释放纹理与追踪表。
 
 ---
 

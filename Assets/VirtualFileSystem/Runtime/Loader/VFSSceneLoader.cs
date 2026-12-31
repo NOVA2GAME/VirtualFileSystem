@@ -347,6 +347,31 @@ namespace Nova.VFS
             }
         }
 
+        public void CollectPackageHolders(Dictionary<string, List<string>> holders)
+        {
+            if (holders == null)
+                return;
+
+            for (int i = 0; i < scenes.Count; i++)
+            {
+                SceneEntry s = scenes[i];
+                if (s.IsReleased || s.HeldPackages.Count == 0)
+                    continue;
+
+                string label = $"Scene:{s.Info.VfsPath}";
+                for (int p = 0; p < s.HeldPackages.Count; p++)
+                {
+                    string pkgName = s.HeldPackages[p].Info.PackageName;
+                    if (!holders.TryGetValue(pkgName, out List<string> list))
+                    {
+                        list = new List<string>();
+                        holders.Add(pkgName, list);
+                    }
+                    list.Add(label);
+                }
+            }
+        }
+
         public List<VFSSceneSnapshot> CaptureSnapshots()
         {
             var sceneSnapshots = new List<VFSSceneSnapshot>(scenes.Count);

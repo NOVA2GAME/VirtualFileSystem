@@ -47,6 +47,7 @@ namespace Nova.VFS
         UniTask UnloadUnusedAsync(bool unloadUnityUnusedAssets);
         void TickIdleUnload(float currentTimeSeconds);
         ulong GetPersistentCacheSizeBytes();
+        UniTask<VFSDiskCoverageSnapshot> RefreshDiskCoverageAsync(CancellationToken ct = default);
         UniTask ClearUnusedCacheAsync();
         UniTask ClearAllCacheAsync();
         VFSRuntimeSnapshot CaptureSnapshot();

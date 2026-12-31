@@ -33,6 +33,8 @@ namespace Nova.VFS
         private float totalPausedSeconds;
         private float finishRealtime;
 
+        internal int BatchId { get; set; }
+
         public VFSStatus Status { get; private set; } = VFSStatus.None;
         public string Error { get; private set; }
         public int PendingPackageCount => targetPackages.Count;

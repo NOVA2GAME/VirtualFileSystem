@@ -185,9 +185,19 @@ public static class ValidV2Usage
 
         await VirtualFileSystem.UnloadUnusedAsync(true);
         ulong cacheBytes = VirtualFileSystem.GetPersistentCacheSizeBytes();
+        VFSDiskCoverageSnapshot diskCov = await VirtualFileSystem.RefreshDiskCoverageAsync();
+        bool diskComputed = diskCov.IsComputed;
         await VirtualFileSystem.ClearUnusedCacheAsync();
         await VirtualFileSystem.ClearAllCacheAsync();
+        VFSRuntimeMonitor.MarkBaseline();
+        bool hasBaseline = VFSRuntimeMonitor.HasBaseline;
+        VFSRuntimeMonitor.ClearBaseline();
+        VFSRuntimeMonitor.ClearEvents();
         VFSRuntimeSnapshot snap = VirtualFileSystem.CaptureDiagnosticsSnapshot();
+        int hCount = snap.Handles.Count;
+        int eCount = snap.RecentEvents.Count;
+        int dlInFlight = snap.Downloads.InFlightPackageCount;
+        float readyRatio = snap.DiskCoverage.LocalReadyRatio;
         VirtualFileSystem.Shutdown();
     }
 }

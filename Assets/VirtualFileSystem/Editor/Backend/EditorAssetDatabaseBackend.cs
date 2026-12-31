@@ -122,49 +122,49 @@ namespace Nova.VFS.Editor
 
         public AssetHandle LoadAssetSync(VFSAssetInfo assetInfo, Type assetType, string subAssetName = null)
         {
-            HandleState state = LoadAssetInternal(assetInfo, assetType ?? typeof(UnityEngine.Object), subAssetName);
+            HandleState state = LoadAssetInternal(assetInfo, assetType ?? typeof(UnityEngine.Object), subAssetName, isAsync: false);
             return new AssetHandle(state, state.Generation);
         }
 
         public AssetHandle<T> LoadAssetSync<T>(VFSAssetInfo assetInfo, string subAssetName = null) where T : UnityEngine.Object
         {
-            HandleState state = LoadAssetInternal(assetInfo, typeof(T), subAssetName);
+            HandleState state = LoadAssetInternal(assetInfo, typeof(T), subAssetName, isAsync: false);
             return new AssetHandle<T>(state, state.Generation);
         }
 
         public AsyncAssetHandle LoadAssetAsync(VFSAssetInfo assetInfo, Type assetType, string subAssetName = null)
         {
-            HandleState state = LoadAssetInternal(assetInfo, assetType ?? typeof(UnityEngine.Object), subAssetName);
+            HandleState state = LoadAssetInternal(assetInfo, assetType ?? typeof(UnityEngine.Object), subAssetName, isAsync: true);
             return new AsyncAssetHandle(state, state.Generation);
         }
 
         public AsyncAssetHandle<T> LoadAssetAsync<T>(VFSAssetInfo assetInfo, string subAssetName = null) where T : UnityEngine.Object
         {
-            HandleState state = LoadAssetInternal(assetInfo, typeof(T), subAssetName);
+            HandleState state = LoadAssetInternal(assetInfo, typeof(T), subAssetName, isAsync: true);
             return new AsyncAssetHandle<T>(state, state.Generation);
         }
 
         public SubAssetsHandle<T> LoadAllSubAssetsSync<T>(VFSAssetInfo assetInfo) where T : UnityEngine.Object
         {
-            HandleState state = LoadAllSubAssetsInternal(assetInfo, typeof(T));
+            HandleState state = LoadAllSubAssetsInternal(assetInfo, typeof(T), isAsync: false);
             return new SubAssetsHandle<T>(state, state.Generation);
         }
 
         public AsyncSubAssetsHandle<T> LoadAllSubAssetsAsync<T>(VFSAssetInfo assetInfo) where T : UnityEngine.Object
         {
-            HandleState state = LoadAllSubAssetsInternal(assetInfo, typeof(T));
+            HandleState state = LoadAllSubAssetsInternal(assetInfo, typeof(T), isAsync: true);
             return new AsyncSubAssetsHandle<T>(state, state.Generation);
         }
 
         public RawAssetHandle LoadRawFileSync(VFSAssetInfo assetInfo)
         {
-            HandleState state = LoadRawInternal(assetInfo);
+            HandleState state = LoadRawInternal(assetInfo, isAsync: false);
             return new RawAssetHandle(state, state.Generation);
         }
 
         public AsyncRawAssetHandle LoadRawFileAsync(VFSAssetInfo assetInfo)
         {
-            HandleState state = LoadRawInternal(assetInfo);
+            HandleState state = LoadRawInternal(assetInfo, isAsync: true);
             return new AsyncRawAssetHandle(state, state.Generation);
         }
 
@@ -248,7 +248,7 @@ namespace Nova.VFS.Editor
             if (!Manifest.TryGetAssetByGuid(guid, rawFile: false, out VFSAssetInfo info) || info.Kind != VFSAssetKind.Asset)
                 return false;
 
-            HandleState leased = LoadAssetInternal(info, typeof(GameObject), subAssetName: null);
+            HandleState leased = LoadAssetInternal(info, typeof(GameObject), subAssetName: null, isAsync: false);
             if (leased.Status != VFSStatus.Succeed)
             {
                 leased.Release(leased.Generation);
@@ -289,6 +289,8 @@ namespace Nova.VFS.Editor
         }
 
         public ulong GetPersistentCacheSizeBytes() => 0UL;
+        public UniTask<VFSDiskCoverageSnapshot> RefreshDiskCoverageAsync(CancellationToken ct = default) =>
+            UniTask.FromResult(CreateEditorDiskCoverage());
         public UniTask ClearUnusedCacheAsync() => UniTask.CompletedTask;
         public UniTask ClearAllCacheAsync() => UniTask.CompletedTask;
 
@@ -314,10 +316,38 @@ namespace Nova.VFS.Editor
                 isInitialized: Manifest != null,
                 backendName: BackendName,
                 playMode: PlayMode,
+                appVersion: Manifest?.AppVersion ?? VFSPaths.CurrentAppVersion,
                 manifestVersion: Manifest?.Version ?? string.Empty,
+                isFallbackOffline: false,
+                idleUnloadDelaySeconds: 0f,
+                isDiagnosticsActive: VFSDiagnosticsTracker.IsActive,
+                hasBaseline: VFSDiagnosticsTracker.HasBaseline,
                 packages: Array.Empty<VFSPackageSnapshot>(),
                 assets: assetList,
-                scenes: sceneSnapshots);
+                scenes: sceneSnapshots,
+                handles: VFSDiagnosticsTracker.CaptureHandleSnapshots(Time.realtimeSinceStartup),
+                downloads: VFSDownloadStateSnapshot.Empty,
+                diskCoverage: CreateEditorDiskCoverage(),
+                recentEvents: VFSDiagnosticsTracker.CaptureRecentEvents());
+        }
+
+        private static VFSDiskCoverageSnapshot CreateEditorDiskCoverage()
+        {
+            return new VFSDiskCoverageSnapshot(
+                isComputed: true,
+                totalManifestPackages: 0,
+                totalManifestBytes: 0UL,
+                buildInPackages: 0,
+                buildInBytes: 0UL,
+                persistentActivePackages: 0,
+                persistentActiveBytes: 0UL,
+                missingPackages: 0,
+                missingBytes: 0UL,
+                persistentTotalBytes: 0UL,
+                persistentReclaimableBytes: 0UL,
+                persistentDownloadTempBytes: 0UL,
+                persistentReclaimableFileCount: 0,
+                packages: Array.Empty<VFSDiskPackageItem>());
         }
 
         public void Shutdown()
@@ -352,7 +382,7 @@ namespace Nova.VFS.Editor
             }
         }
 
-        private HandleState LoadAssetInternal(VFSAssetInfo info, Type assetType, string subAssetName)
+        private HandleState LoadAssetInternal(VFSAssetInfo info, Type assetType, string subAssetName, bool isAsync)
         {
             if (info.Kind != VFSAssetKind.Asset)
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
@@ -390,10 +420,15 @@ namespace Nova.VFS.Editor
             }
 
             TrackedAsset tracked = Track(info);
-            return HandleState.CreateImmediateAssetSuccess(obj, () => ReleaseTracked(tracked));
+            HandleState state = HandleState.CreateImmediateAssetSuccess(obj, () => ReleaseTracked(tracked));
+            VFSHandleOperationKind opKind = string.IsNullOrEmpty(subAssetName)
+                ? VFSHandleOperationKind.LoadAsset
+                : VFSHandleOperationKind.LoadSubAsset;
+            VFSDiagnosticsTracker.TrackHandle(state, state.Generation, opKind, isAsync, info.VfsPath, info.PackageName, assetType?.Name);
+            return state;
         }
 
-        private HandleState LoadAllSubAssetsInternal(VFSAssetInfo info, Type assetType)
+        private HandleState LoadAllSubAssetsInternal(VFSAssetInfo info, Type assetType, bool isAsync)
         {
             if (info.Kind != VFSAssetKind.Asset)
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是普通资产（实际为 {info.Kind}）。");
@@ -421,10 +456,12 @@ namespace Nova.VFS.Editor
                 typed[i] = matched[i];
 
             TrackedAsset tracked = Track(info);
-            return HandleState.CreateImmediateSubAssetsSuccess(typed, () => ReleaseTracked(tracked));
+            HandleState state = HandleState.CreateImmediateSubAssetsSuccess(typed, () => ReleaseTracked(tracked));
+            VFSDiagnosticsTracker.TrackHandle(state, state.Generation, VFSHandleOperationKind.LoadAllSubAssets, isAsync, info.VfsPath, info.PackageName, elementType.Name);
+            return state;
         }
 
-        private HandleState LoadRawInternal(VFSAssetInfo info)
+        private HandleState LoadRawInternal(VFSAssetInfo info, bool isAsync)
         {
             if (info.Kind != VFSAssetKind.RawFile)
                 return HandleState.CreateImmediateFailure($"资源 '{info.VfsPath}' 不是 RawFile（实际为 {info.Kind}）。");
@@ -444,11 +481,13 @@ namespace Nova.VFS.Editor
                 return data;
             }
 
-            return HandleState.CreateImmediateRawSuccess(
+            HandleState state = HandleState.CreateImmediateRawSuccess(
                 fullPath,
                 ReadBytes,
                 () => ReadBytes(cache: true),
                 () => ReleaseTracked(tracked));
+            VFSDiagnosticsTracker.TrackHandle(state, state.Generation, VFSHandleOperationKind.LoadRawFile, isAsync, info.VfsPath, info.PackageName, "RawFile");
+            return state;
         }
 
         private async UniTaskVoid LoadEditorSceneAsync(

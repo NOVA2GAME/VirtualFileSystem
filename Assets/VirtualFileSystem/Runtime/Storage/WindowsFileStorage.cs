@@ -457,6 +457,225 @@ namespace Nova.VFS
             return total;
         }
 
+        public UniTask<VFSDiskCoverageSnapshot> ComputeDiskCoverageAsync(
+            VFSManifest manifest,
+            IReadOnlyCollection<string> loadedPackageNames = null,
+            CancellationToken ct = default)
+        {
+            if (manifest == null)
+                return UniTask.FromResult(VFSDiskCoverageSnapshot.Empty);
+
+            // 在主线程提前解析 VFSPaths 目录（避免后台线程访问 Application.dataPath / streamingAssetsPath）
+            string buildInPackagesDir = VFSPaths.BuildInPackagesDirectory;
+            string persistentRootDir = VFSPaths.PersistentRootDirectory;
+            string persistentPackagesDir = VFSPaths.PersistentPackagesDirectory;
+            string persistentDownloadsDir = VFSPaths.PersistentDownloadsDirectory;
+            string persistentManifestDir = VFSPaths.PersistentManifestDirectory;
+            string persistentVersionPath = VFSPaths.PersistentVersionFilePath;
+
+            HashSet<string> loadedSet = loadedPackageNames != null && loadedPackageNames.Count > 0
+                ? new HashSet<string>(loadedPackageNames, StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            return UniTask.RunOnThreadPool(() => ComputeDiskCoverageCore(
+                manifest,
+                loadedSet,
+                buildInPackagesDir,
+                persistentRootDir,
+                persistentPackagesDir,
+                persistentDownloadsDir,
+                persistentManifestDir,
+                persistentVersionPath,
+                ct), cancellationToken: ct);
+        }
+
+        private static VFSDiskCoverageSnapshot ComputeDiskCoverageCore(
+            VFSManifest manifest,
+            HashSet<string> loadedSet,
+            string buildInPackagesDir,
+            string persistentRootDir,
+            string persistentPackagesDir,
+            string persistentDownloadsDir,
+            string persistentManifestDir,
+            string persistentVersionPath,
+            CancellationToken ct)
+        {
+            int totalPkgs = manifest.Packages.Count;
+            ulong totalBytes = 0UL;
+            int buildInPkgs = 0;
+            ulong buildInBytes = 0UL;
+            int persistentPkgs = 0;
+            ulong persistentBytes = 0UL;
+            int missingPkgs = 0;
+            ulong missingBytes = 0UL;
+
+            var items = new List<VFSDiskPackageItem>(totalPkgs);
+            var preservedPkgFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var preservedManifestVersions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                manifest.Version
+            };
+
+            for (int i = 0; i < totalPkgs; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                VFSPackageInfo pkg = manifest.Packages[i];
+                totalBytes += pkg.Size;
+                preservedPkgFiles.Add(pkg.FileName);
+
+                string persistentFile = Path.Combine(persistentPackagesDir, pkg.FileName);
+                string buildInFile = Path.Combine(buildInPackagesDir, pkg.FileName);
+
+                VFSPackageDiskLocation loc;
+                if (FileExistsWithExpectedSize(persistentFile, pkg.Size))
+                {
+                    loc = VFSPackageDiskLocation.Persistent;
+                    persistentPkgs++;
+                    persistentBytes += pkg.Size;
+                }
+                else if (FileExistsWithExpectedSize(buildInFile, pkg.Size))
+                {
+                    loc = VFSPackageDiskLocation.BuildIn;
+                    buildInPkgs++;
+                    buildInBytes += pkg.Size;
+                }
+                else
+                {
+                    loc = VFSPackageDiskLocation.Missing;
+                    missingPkgs++;
+                    missingBytes += pkg.Size;
+                }
+
+                bool isLoaded = loadedSet != null && loadedSet.Contains(pkg.PackageName);
+                items.Add(new VFSDiskPackageItem(
+                    pkg.PackageName,
+                    pkg.FileName,
+                    pkg.PackageType,
+                    pkg.Size,
+                    loc,
+                    pkg.IsResident,
+                    isLoaded));
+            }
+
+            // 同步识别离线 version.txt 指向的同 AppVersion 保留集合，使“可清理空间”口径与 ClearUnusedCacheAsync 一致
+            if (TryReadVersionPointer(persistentVersionPath, out string offlineVer, out _) &&
+                !string.Equals(offlineVer, manifest.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                string offlineBinPath = Path.Combine(persistentManifestDir, offlineVer, VFSPaths.ManifestBinaryFileName);
+                if (File.Exists(offlineBinPath))
+                {
+                    try
+                    {
+                        VFSManifest offlineManifest = VFSManifest.FromBinary(File.ReadAllBytes(offlineBinPath));
+                        if (string.Equals(offlineManifest.AppVersion, manifest.AppVersion, StringComparison.OrdinalIgnoreCase))
+                        {
+                            preservedManifestVersions.Add(offlineVer);
+                            for (int i = 0; i < offlineManifest.Packages.Count; i++)
+                                preservedPkgFiles.Add(offlineManifest.Packages[i].FileName);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            ulong persistentTotalBytes = 0UL;
+            ulong persistentDownloadTempBytes = 0UL;
+            ulong persistentReclaimableBytes = 0UL;
+            int persistentReclaimableFileCount = 0;
+
+            if (!string.IsNullOrEmpty(persistentRootDir) && Directory.Exists(persistentRootDir))
+            {
+                try
+                {
+                    string[] allFiles = Directory.GetFiles(persistentRootDir, "*", SearchOption.AllDirectories);
+                    string normPackagesDir = NormalizeDirPrefix(persistentPackagesDir);
+                    string normDownloadsDir = NormalizeDirPrefix(persistentDownloadsDir);
+                    string normManifestDir = NormalizeDirPrefix(persistentManifestDir);
+
+                    for (int i = 0; i < allFiles.Length; i++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string filePath = allFiles[i];
+                        ulong size;
+                        try
+                        {
+                            size = (ulong)new FileInfo(filePath).Length;
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        persistentTotalBytes += size;
+                        string normFile = filePath.Replace('/', '\\');
+
+                        if (normFile.StartsWith(normDownloadsDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            persistentDownloadTempBytes += size;
+                            persistentReclaimableBytes += size;
+                            persistentReclaimableFileCount++;
+                        }
+                        else if (normFile.StartsWith(normPackagesDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string fileName = Path.GetFileName(normFile);
+                            if (!preservedPkgFiles.Contains(fileName))
+                            {
+                                persistentReclaimableBytes += size;
+                                persistentReclaimableFileCount++;
+                            }
+                        }
+                        else if (normFile.StartsWith(normManifestDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string rel = normFile.Substring(normManifestDir.Length);
+                            int slash = rel.IndexOf('\\');
+                            if (slash > 0)
+                            {
+                                string verFolder = rel.Substring(0, slash);
+                                if (!preservedManifestVersions.Contains(verFolder))
+                                {
+                                    persistentReclaimableBytes += size;
+                                    persistentReclaimableFileCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                }
+            }
+
+            return new VFSDiskCoverageSnapshot(
+                isComputed: true,
+                totalManifestPackages: totalPkgs,
+                totalManifestBytes: totalBytes,
+                buildInPackages: buildInPkgs,
+                buildInBytes: buildInBytes,
+                persistentActivePackages: persistentPkgs,
+                persistentActiveBytes: persistentBytes,
+                missingPackages: missingPkgs,
+                missingBytes: missingBytes,
+                persistentTotalBytes: persistentTotalBytes,
+                persistentReclaimableBytes: persistentReclaimableBytes,
+                persistentDownloadTempBytes: persistentDownloadTempBytes,
+                persistentReclaimableFileCount: persistentReclaimableFileCount,
+                packages: items);
+        }
+
+        private static string NormalizeDirPrefix(string dir)
+        {
+            if (string.IsNullOrEmpty(dir))
+                return string.Empty;
+            string norm = dir.Replace('/', '\\');
+            return norm.EndsWith("\\", StringComparison.Ordinal) ? norm : norm + "\\";
+        }
+
         public void ClearAllPersistentCache(HashSet<string> protectedPackageFileNames = null)
         {
             var remaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

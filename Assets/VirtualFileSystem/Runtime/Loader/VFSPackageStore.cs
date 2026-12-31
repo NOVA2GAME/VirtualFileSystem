@@ -16,6 +16,7 @@ namespace Nova.VFS
         public AssetBundle Bundle;
         public AssetBundleCreateRequest PendingCreateRequest;
         public string LocalFilePath;
+        public VFSPackageSource Source;
         public string Error;
         public VFSSharedAsyncGate LoadGate;
         public CancellationTokenSource LoadCts;
@@ -157,14 +158,26 @@ namespace Nova.VFS
             out string localPath,
             out string error)
         {
+            return TryResolveAndVerifyLocalPackageSync(pkgInfo, targetLabel, out localPath, out _, out error);
+        }
+
+        public bool TryResolveAndVerifyLocalPackageSync(
+            VFSPackageInfo pkgInfo,
+            string targetLabel,
+            out string localPath,
+            out VFSPackageSource source,
+            out string error)
+        {
             if (!storage.TryResolveLocalPackage(pkgInfo, out localPath, out bool isPersistent))
             {
+                source = VFSPackageSource.Unknown;
                 error = $"同步加载失败：{targetLabel} 尚未下载到本地（同步 API 不阻塞等待网络，请先预下载或改用异步 API）。";
                 return false;
             }
 
             if (storage.VerifyLocalPackageSync(pkgInfo, localPath, isPersistent))
             {
+                source = isPersistent ? VFSPackageSource.Persistent : VFSPackageSource.BuildIn;
                 error = null;
                 return true;
             }
@@ -176,13 +189,19 @@ namespace Nova.VFS
                 string buildInPath = VFSPaths.GetBuildInPackagePath(pkgInfo.FileName);
                 if (File.Exists(buildInPath) && (ulong)new FileInfo(buildInPath).Length == pkgInfo.Size)
                 {
+                    VFSDiagnosticsTracker.RecordEvent(
+                        VFSDiagnosticEventLevel.Warning,
+                        "Package",
+                        $"同步加载发现持久化包校验失败，已回退随包副本: {pkgInfo.PackageName}");
                     localPath = buildInPath;
+                    source = VFSPackageSource.BuildIn;
                     error = null;
                     return true;
                 }
             }
 
             localPath = null;
+            source = VFSPackageSource.Unknown;
             error = $"同步加载失败：{targetLabel} 本地文件校验失败。";
             return false;
         }
@@ -199,6 +218,7 @@ namespace Nova.VFS
 
             // 先检查整条依赖链是否全部本地就绪，避免只加载一半后失败
             var localPaths = new string[depInfos.Count];
+            var sources = new VFSPackageSource[depInfos.Count];
             var entries = new List<VFSPackageEntry>(depInfos.Count);
 
             for (int i = 0; i < depInfos.Count; i++)
@@ -215,10 +235,11 @@ namespace Nova.VFS
                 if (pkg.PendingCreateRequest != null)
                     continue;
 
-                if (!TryResolveAndVerifyLocalPackageSync(pkg.Info, $"资源包 '{pkg.Info.PackageName}'", out string localPath, out error))
+                if (!TryResolveAndVerifyLocalPackageSync(pkg.Info, $"资源包 '{pkg.Info.PackageName}'", out string localPath, out VFSPackageSource src, out error))
                     return false;
 
                 localPaths[i] = localPath;
+                sources[i] = src;
             }
 
             // 全部本地就绪，依次同步加载（或同步接管在途本地异步请求）
@@ -247,6 +268,7 @@ namespace Nova.VFS
                 if (pkg.Info.PackageType == VFSPackageType.RawFile)
                 {
                     pkg.LocalFilePath = localPaths[i];
+                    pkg.Source = sources[i];
                     pkg.Status = VFSStatus.Succeed;
                 }
                 else
@@ -261,6 +283,7 @@ namespace Nova.VFS
                     }
                     pkg.Bundle = ab;
                     pkg.LocalFilePath = localPaths[i];
+                    pkg.Source = sources[i];
                     pkg.Status = VFSStatus.Succeed;
                 }
             }
@@ -327,11 +350,14 @@ namespace Nova.VFS
                 if (pkg.Info.PackageType == VFSPackageType.RawFile)
                 {
                     pkg.LocalFilePath = localPath;
+                    pkg.Source = ResolveSourceFromPath(localPath);
                     pkg.Status = VFSStatus.Succeed;
                     pkg.Error = null;
                     return;
                 }
 
+                pkg.LocalFilePath = localPath;
+                pkg.Source = ResolveSourceFromPath(localPath);
                 AssetBundleCreateRequest req = AssetBundle.LoadFromFileAsync(localPath);
                 pkg.PendingCreateRequest = req;
                 await req;
@@ -415,7 +441,7 @@ namespace Nova.VFS
             pinnedEntries.Clear();
         }
 
-        public void UnloadZeroRefPackages(float minIdleSeconds, float currentTime)
+        public int UnloadZeroRefPackages(float minIdleSeconds, float currentTime)
         {
             List<string> toRemove = null;
             foreach (KeyValuePair<string, VFSPackageEntry> kvp in packages)
@@ -442,14 +468,62 @@ namespace Nova.VFS
             {
                 for (int i = 0; i < toRemove.Count; i++)
                     packages.Remove(toRemove[i]);
+                return toRemove.Count;
             }
+
+            return 0;
         }
 
-        public List<VFSPackageSnapshot> CaptureSnapshots()
+        public List<string> CollectLoadedPackageNames()
+        {
+            var names = new List<string>(packages.Count);
+            foreach (KeyValuePair<string, VFSPackageEntry> kvp in packages)
+            {
+                if (kvp.Value.IsReady)
+                    names.Add(kvp.Key);
+            }
+            return names;
+        }
+
+        public List<VFSPackageSnapshot> CaptureSnapshots(
+            Dictionary<string, List<string>> reverseHolders = null,
+            float idleUnloadDelaySeconds = 0f,
+            float currentRealtime = 0f)
         {
             var pkgSnapshots = new List<VFSPackageSnapshot>(packages.Count);
             foreach (VFSPackageEntry pkg in packages.Values)
             {
+                float idleSeconds = 0f;
+                float idleRemaining = -1f;
+                if (!pkg.Info.IsResident && pkg.RefCount == 0 && pkg.LastZeroRefTime > 0f && currentRealtime > 0f)
+                {
+                    idleSeconds = Math.Max(0f, currentRealtime - pkg.LastZeroRefTime);
+                    if (idleUnloadDelaySeconds > 0f)
+                        idleRemaining = Math.Max(0f, idleUnloadDelaySeconds - idleSeconds);
+                }
+
+                string[] heldBy;
+                List<string> holderList = null;
+                if (reverseHolders != null)
+                    reverseHolders.TryGetValue(pkg.Info.PackageName, out holderList);
+
+                if (pkg.Info.IsResident)
+                {
+                    int extra = holderList != null ? holderList.Count : 0;
+                    heldBy = new string[1 + extra];
+                    heldBy[0] = "Resident";
+                    for (int i = 0; i < extra; i++)
+                        heldBy[i + 1] = holderList[i];
+                }
+                else if (holderList != null && holderList.Count > 0)
+                {
+                    heldBy = holderList.ToArray();
+                }
+                else
+                {
+                    heldBy = Array.Empty<string>();
+                }
+
                 pkgSnapshots.Add(new VFSPackageSnapshot(
                     pkg.Info.PackageName,
                     pkg.Info.PackageType,
@@ -457,9 +531,34 @@ namespace Nova.VFS
                     pkg.RefCount,
                     pkg.Info.Size,
                     pkg.Info.IsResident,
-                    pkg.Info.Dependencies));
+                    pkg.Info.Dependencies,
+                    pkg.Source,
+                    idleSeconds,
+                    idleRemaining,
+                    heldBy));
             }
             return pkgSnapshots;
+        }
+
+        private static VFSPackageSource ResolveSourceFromPath(string localPath)
+        {
+            if (string.IsNullOrEmpty(localPath))
+                return VFSPackageSource.Unknown;
+
+            string normPath = localPath.Replace('/', '\\');
+            string persistentDir = VFSPaths.PersistentPackagesDirectory.Replace('/', '\\');
+            if (!persistentDir.EndsWith("\\", StringComparison.Ordinal))
+                persistentDir += "\\";
+            if (normPath.StartsWith(persistentDir, StringComparison.OrdinalIgnoreCase))
+                return VFSPackageSource.Persistent;
+
+            string buildInDir = VFSPaths.BuildInPackagesDirectory.Replace('/', '\\');
+            if (!buildInDir.EndsWith("\\", StringComparison.Ordinal))
+                buildInDir += "\\";
+            if (normPath.StartsWith(buildInDir, StringComparison.OrdinalIgnoreCase))
+                return VFSPackageSource.BuildIn;
+
+            return VFSPackageSource.Unknown;
         }
 
         public void Shutdown()

@@ -38,7 +38,8 @@ namespace Nova.VFS
 
         public async UniTask<VFSInitResult> InitializeAsync(
             VFSInitOptions options,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            Action<VFSDownloadManager> onWeakOnlineDownloadManagerChanged = null)
         {
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
@@ -82,12 +83,17 @@ namespace Nova.VFS
                     options.RemoteFileSource,
                     VFSPlayMode.Online,
                     options.MaxConcurrentDownloads);
+                onWeakOnlineDownloadManagerChanged?.Invoke(updateDlMgr);
 
                 try
                 {
                     VFSDownloadHandle dl = updateDlMgr.CreateBatchDownload(new List<VFSPackageInfo>(remoteManifest.Packages));
                     if (dl.PendingPackageCount > 0)
                     {
+                        VFSDiagnosticsTracker.RecordEvent(
+                            VFSDiagnosticEventLevel.Info,
+                            "Update",
+                            $"WeakOnline 检测到新版本 {remoteManifest.Version}，待下载 {dl.PendingPackageCount} 个包（{VFSUtility.FormatBytes(dl.TotalBytes)}）");
                         using (ct.Register(() => dl.Cancel()))
                         {
                             if (options.OnWeakOnlineUpdateAsync != null)
@@ -112,6 +118,10 @@ namespace Nova.VFS
                         if (!dl.IsSucceed)
                         {
                             storage.FlushVerifiedCache();
+                            VFSDiagnosticsTracker.RecordEvent(
+                                VFSDiagnosticEventLevel.Warning,
+                                "Update",
+                                $"WeakOnline 启动更新未完成（状态={dl.Status}，原因={dl.Error}），已回退本地版本");
                             Debug.LogWarning($"[VFS] WeakOnline 启动更新未完成（状态={dl.Status}，原因={dl.Error}），已安全回退本地完整版本。");
                             VFSManifest fallback = await LoadLocalCompleteManifestAsync(ct);
                             return new VFSInitResult(fallback, isFallbackOffline: true);
@@ -120,6 +130,7 @@ namespace Nova.VFS
                 }
                 finally
                 {
+                    onWeakOnlineDownloadManagerChanged?.Invoke(null);
                     updateDlMgr.Shutdown();
                 }
 
@@ -150,6 +161,10 @@ namespace Nova.VFS
             }
             catch (Exception ex)
             {
+                VFSDiagnosticsTracker.RecordEvent(
+                    VFSDiagnosticEventLevel.Warning,
+                    "Update",
+                    $"WeakOnline 启动更新异常，已回退本地版本: {ex.Message}");
                 Debug.LogWarning($"[VFS] WeakOnline 启动远端更新失败，已安全回退本地完整版本: {ex.Message}");
                 VFSManifest fallback = await LoadLocalCompleteManifestAsync(ct);
                 return new VFSInitResult(fallback, isFallbackOffline: true);
