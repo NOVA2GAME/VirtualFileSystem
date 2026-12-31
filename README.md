@@ -5,7 +5,7 @@
 <br />
 
 ![Unity](https://img.shields.io/badge/Unity-2022.3%2B-000000?style=flat-square&logo=unity&logoColor=white)
-![UPM](https://img.shields.io/badge/UPM-v1.5.0-16A34A?style=flat-square)
+![UPM](https://img.shields.io/badge/UPM-v1.5.1-16A34A?style=flat-square)
 ![SBP](https://img.shields.io/badge/Build-SBP%201.21.23-2563EB?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC-7C3AED?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
@@ -144,10 +144,10 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 
 ```text
 # GitHub
-https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0
+https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.1
 
 # Gitee 镜像
-https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0
+https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.1
 ```
 
 ### 方式二：编辑 `Packages/manifest.json`
@@ -157,7 +157,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0"
+    "cn.nova2.vfs": "https://github.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.1"
   }
 }
 ```
@@ -167,7 +167,7 @@ https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem
 ```json
 {
   "dependencies": {
-    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.0"
+    "cn.nova2.vfs": "https://gitee.com/NOVA2GAME/VirtualFileSystem.git?path=/Assets/VirtualFileSystem#v1.5.1"
   }
 }
 ```
@@ -302,6 +302,8 @@ public class GameBoot : MonoBehaviour
 ---
 
 ## 常用代码 API 速查
+
+> 完整业务层 API 分组速查表见 **[业务层 API 速查手册（API_Reference.md）](Assets/VirtualFileSystem/Documentation~/API_Reference.md)**。
 
 <details open>
 <summary><strong>展开 / 收起：初始化、资产与子资产、预制体、RawFile、场景及热更下载示例</strong></summary>
@@ -492,4 +494,5 @@ public class VFSUsageExamples : MonoBehaviour
 
 ## 详细文档
 
+- [业务层 API 速查手册](Assets/VirtualFileSystem/Documentation~/API_Reference.md)：按业务场景分组的完整公开 API 参考与句柄能力对照表（随 UPM 包分发）。
 - [架构设计规格书](Assets/VirtualFileSystemLab/Docs/VFS_V2_DesignSpec.md)：自动分包算法与大型 3D 工程压测依据、二进制清单结构、三模式状态流转、自适应下载暂停与三层回归测试体系。

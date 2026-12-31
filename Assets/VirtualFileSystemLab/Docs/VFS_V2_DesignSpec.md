@@ -151,8 +151,8 @@ SBP 中间缓存隔离于 `VFSBuild/_BundleCache/{Platform}/`；**构建仓库�
 - **配置化无参初始化与查询**：
   - 唯一公开初始化入口 `InitAsync(Func<VFSDownloadHandle, UniTask> onWeakOnlineUpdateAsync = null, CancellationToken ct = default)`：真实后端自动读取并 Fail-Loud 校验 `StreamingAssets/Nova/vfs_config.xml`（含 `<Boot>` 启动不可变参数与 `<Runtime>` 运行期默认参数，兼容 UTF-8 BOM）；Editor `AssetDatabase` 模拟后端免配置直通；已完成初始化后重复调用打印 Warning 并安全忽略，初始化进行中并发重入抛 `InvalidOperationException`。
   - 运行期动态可调：`LogLoadErrors`（默认 `false`）、`IdleUnloadDelaySeconds`（默认 `0`，> 0 自动启用内置轻量轮询回收）、`VFSRuntimeMonitor.SetEnabled(bool)` / `Show()` / `Hide()` / `Toggle()`。
-  - 辅助查询：`PreloadResidentShadersAsync(...)`、`Shutdown()`、`Contains(...)`、`IsLocallyReady(...)`、`GetAssetPaths(prefix, recursive)`。
-- **资产、子资产与弱引用扩展**：同步与异步成对提供 `LoadAsset<T>` / `LoadAsset`、`LoadSubAsset<T>`、`LoadAllSubAssets<T>`（支持 `Component` 类型自动按 `GameObject` 加载取根组件，与 Editor 模拟后端一致；子资产 `Assets` 底层直接构造真实类型 `T[]` 零重复分配），并配套 `VFSAssetReferenceExtensions` 便捷扩展方法；运行时内部划分为 `VFSPackageStore`、`VFSSceneLoader` 与 `VFSResourceManager`，支持同帧同步接管在途本地异步请求、多依赖中途钉住防误卸载、多消费者共享实时进度与独立取消。
+  - 辅助查询：`PreloadResidentShadersAsync(...)`、`Shutdown()`、`Contains(...)`、`IsLocallyReady(...)`、`IsLocallyReadyByPrefix(...)`、`GetAssetPaths(prefix, recursive)`。
+- **资产、子资产与弱引用扩展**：同步与异步成对提供 `LoadAsset<T>` / `LoadAsset(path/ref, Type)`、`LoadSubAsset<T>` / `LoadSubAsset(path, subName, Type)`、`LoadAllSubAssets<T>`（支持 `Component` 类型自动按 `GameObject` 加载取根组件，与 Editor 模拟后端一致；子资产 `Assets` 底层直接构造真实类型 `T[]` 零重复分配），并配套 `VFSAssetReferenceExtensions` 便捷扩展方法；运行时内部划分为 `VFSPackageStore`、`VFSSceneLoader` 与 `VFSResourceManager`，支持同帧同步接管在途本地异步请求、多依赖中途钉住防误卸载、多消费者共享实时进度与独立取消。
 - **预制体双路径实例化**：
   - **路径 1（手动）**：`LoadAsset<GameObject>` + 原生 `Object.Instantiate` + 手动 `Release()`（适合对象池模板）。
   - **路径 2（托管）**：`Instantiate` / `InstantiateAsync`（含强类型组件重载 `Instantiate<T>` / `InstantiateAsync<T>`、`AsyncInstantiateHandle<T>` 与 `ReleaseInstance(Component)`，预检根节点组件防产出孤儿物体）+ 直接 `Destroy(go)` 或 `ReleaseInstance` 自动归还计数；`VFSInstanceReleaser` 对**激活态**误用原生 `Object.Instantiate(go)` 克隆出的物体在 `Awake()` 自动补领独立租约并输出 `Debug.LogWarning`。
@@ -202,13 +202,13 @@ Assets/VirtualFileSystemLab/                    # 验证工程与回归套件（
 ├── Editor/                                     # Nova.VirtualFileSystem.TestFixtures.Editor（VFSPlayerValidationBuild）
 └── Tests/
     ├── EditMode/                               # Nova.VirtualFileSystem.Tests.EditMode（49 条用例 + VFSPlayModeBuildSetup）
-    └── PlayMode/                               # Nova.VirtualFileSystem.Tests.PlayMode（65 条用例）
+    └── PlayMode/                               # Nova.VirtualFileSystem.Tests.PlayMode（66 条用例）
 ```
 
 ### 三层回归防线
-1. **离线编译与契约门禁（`Tools/Test-VFSSource.ps1`）**：校验全部 6 个程序集 + Player 条件编译 0 错误，以及 Editor / Player **10/10** 公开 API 与同步/异步句柄编译期契约。
+1. **离线编译与契约门禁（`Tools/Test-VFSSource.ps1`）**：校验全部 6 个程序集 + Player 条件编译 0 错误，以及 Editor / Player **12/12** 公开 API 与同步/异步句柄编译期契约。
 2. **EditMode（49 条）**：覆盖二进制清单与双表索引、启动配置 XML 严格校验与 BOM 兼容、目录树 XML 同步与重名检测、分包精准边界/超大场景纯叶子拆包/SCC 原子破环与终态 DAG 门禁、12 组实景资产分析与强引用审计、隔离 SBP 构建与 `link.xml` 幂等同步、历史归档与 Fail-Closed 孤儿包清理。
-3. **PlayMode（65 条）+ 独立真机 `.exe` Player（9/9，共享 `VFSValidationCases`）**：覆盖配置化无参启动与幂等/并发重入、全公开 API（含强类型组件实例化、双表 `Asset+Raw`、子资产、误克隆自愈、多依赖防卸载、并发同步/异步守卫、空闲自动回收、场景取消与 `Shutdown` 交错）、真实本地 `HttpListener` 的 HTTP 206/200 流式降级、共享下载消费者计数、三模式回退与缓存清理保护，以及运行时全景可观测性（关闭零追踪、前置激活、句柄基线 Diff、反向持有链、后台异步磁盘覆盖率与在途下载快照）。
+3. **PlayMode（66 条）+ 独立真机 `.exe` Player（9/9，共享 `VFSValidationCases`）**：覆盖配置化无参启动与幂等/并发重入、全公开 API（含强类型组件实例化、双表 `Asset+Raw`、子资产、误克隆自愈、多依赖防卸载、并发同步/异步守卫、空闲自动回收、场景取消与 `Shutdown` 交错）、真实本地 `HttpListener` 的 HTTP 206/200 流式降级、共享下载消费者计数、三模式回退与缓存清理保护，以及运行时全景可观测性（关闭零追踪、前置激活、句柄基线 Diff、反向持有链、后台异步磁盘覆盖率与在途下载快照）。
 
 ---
 

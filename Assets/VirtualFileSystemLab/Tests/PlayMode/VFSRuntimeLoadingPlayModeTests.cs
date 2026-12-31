@@ -939,5 +939,87 @@ namespace Nova.VFS.Tests.PlayMode
             using (AssetHandle<Sprite> nullLoad = nullSpriteRef.LoadAsset())
                 Assert.AreEqual(VFSStatus.Failed, nullLoad.Status);
         });
+
+        [UnityTest]
+        public IEnumerator TypeOverloads_PrefixReadiness_AndSceneParametersRef_WorkOnRealBundleBackend() => UniTask.ToCoroutine(async () =>
+        {
+            await VirtualFileSystem.InitAsync(new VFSInitOptions { PlayMode = VFSPlayMode.Standalone });
+
+            // 1. 目录前缀本地就绪查询
+            Assert.IsTrue(VirtualFileSystem.IsLocallyReadyByPrefix("TestVFS"));
+            Assert.IsTrue(VirtualFileSystem.IsLocallyReadyByPrefix("TestVFS/03_MergeIcons"));
+            Assert.IsFalse(VirtualFileSystem.IsLocallyReadyByPrefix("TestVFS/NotExistFolder"), "不存在的目录前缀不应误判为就绪。");
+
+            // 获取 CycleA 的 GUID
+            string cycleAGuid;
+            using (AssetHandle<GameObject> tmp = VirtualFileSystem.LoadAsset<GameObject>("TestVFS/CycleA"))
+            {
+                Assert.IsTrue(tmp.IsSucceed);
+                VFSRuntimeSnapshot snap = VirtualFileSystem.CaptureDiagnosticsSnapshot();
+                cycleAGuid = snap.Assets.First(a => string.Equals(a.VfsPath, "TestVFS/CycleA", StringComparison.OrdinalIgnoreCase)).Guid;
+            }
+            await VirtualFileSystem.UnloadUnusedAsync();
+
+            // 1b. 运行时 Type 非泛型资产加载（路径 + 弱引用，同步 + 异步）
+            using (AssetHandle byTypeSync = VirtualFileSystem.LoadAsset("TestVFS/CycleA", typeof(VFSTestPeerLink)))
+            {
+                Assert.IsTrue(byTypeSync.IsSucceed, byTypeSync.Error);
+                Assert.IsInstanceOf<VFSTestPeerLink>(byTypeSync.Asset);
+            }
+
+            using (AsyncAssetHandle byTypeAsync = VirtualFileSystem.LoadAssetAsync("TestVFS/CycleA", typeof(VFSTestPeerLink)))
+            {
+                await byTypeAsync;
+                Assert.IsTrue(byTypeAsync.IsSucceed, byTypeAsync.Error);
+                Assert.IsInstanceOf<VFSTestPeerLink>(byTypeAsync.Asset);
+            }
+
+            var baseRef = new VFSAssetReference(cycleAGuid);
+            using (AssetHandle refTypeSync = VirtualFileSystem.LoadAsset(baseRef, typeof(VFSTestPeerLink)))
+            {
+                Assert.IsTrue(refTypeSync.IsSucceed, refTypeSync.Error);
+                Assert.IsInstanceOf<VFSTestPeerLink>(refTypeSync.Asset);
+            }
+            using (AsyncAssetHandle refTypeAsync = VirtualFileSystem.LoadAssetAsync(baseRef, typeof(VFSTestPeerLink)))
+            {
+                await refTypeAsync;
+                Assert.IsTrue(refTypeAsync.IsSucceed, refTypeAsync.Error);
+                Assert.IsInstanceOf<VFSTestPeerLink>(refTypeAsync.Asset);
+            }
+
+            // 2. 运行时 Type 子资产加载（同步 + 异步）
+            using (AssetHandle subSync = VirtualFileSystem.LoadSubAsset("TestVFS/Test_SpriteSheet", "Slice_Blue", typeof(Sprite)))
+            {
+                Assert.IsTrue(subSync.IsSucceed, subSync.Error);
+                Assert.IsInstanceOf<Sprite>(subSync.Asset);
+                Assert.AreEqual("Slice_Blue", subSync.Asset.name);
+            }
+            using (AsyncAssetHandle subAsync = VirtualFileSystem.LoadSubAssetAsync("TestVFS/Test_SpriteSheet", "Slice_Green", typeof(Sprite)))
+            {
+                await subAsync;
+                Assert.IsTrue(subAsync.IsSucceed, subAsync.Error);
+                Assert.IsInstanceOf<Sprite>(subAsync.Asset);
+                Assert.AreEqual("Slice_Green", subAsync.Asset.name);
+            }
+
+            // 非 UnityEngine.Object 类型应静默返回 Failed 句柄而非抛异常
+            using (AssetHandle badType = VirtualFileSystem.LoadAsset("TestVFS/CycleA", typeof(string)))
+                Assert.AreEqual(VFSStatus.Failed, badType.Status);
+
+            // 3. VFSSceneReference 的 LoadSceneParameters 重载（静态方法 + 扩展方法）
+            VFSManifest manifest = VFSManifest.FromBinary(File.ReadAllBytes(VFSPaths.GetBuildInManifestBinaryPath(VirtualFileSystem.CurrentManifestVersion)));
+            Assert.IsTrue(manifest.TryGetAssetByPath("TestVFS/VFS_LevelA", out VFSAssetInfo levelInfo));
+            var sceneRef = new VFSSceneReference(levelInfo.Guid);
+
+            SceneHandle sh1 = sceneRef.LoadScene(new LoadSceneParameters(LoadSceneMode.Additive, LocalPhysicsMode.None));
+            Assert.IsTrue(sh1.IsSucceed && sh1.Scene.IsValid(), sh1.Error);
+            await UniTask.WaitUntil(() => sh1.Scene.isLoaded);
+            await SceneManager.UnloadSceneAsync(sh1.Scene);
+
+            SceneHandle sh2 = VirtualFileSystem.LoadScene(sceneRef, new LoadSceneParameters(LoadSceneMode.Additive));
+            Assert.IsTrue(sh2.IsSucceed && sh2.Scene.IsValid(), sh2.Error);
+            await UniTask.WaitUntil(() => sh2.Scene.isLoaded);
+            await SceneManager.UnloadSceneAsync(sh2.Scene);
+        });
     }
 }

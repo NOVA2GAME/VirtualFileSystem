@@ -110,6 +110,11 @@ namespace Nova.VFS
             LoadSceneMode mode = LoadSceneMode.Single) =>
             VirtualFileSystem.LoadScene(reference, mode);
 
+        public static SceneHandle LoadScene(
+            this VFSSceneReference reference,
+            LoadSceneParameters parameters) =>
+            VirtualFileSystem.LoadScene(reference, parameters);
+
         public static AsyncSceneHandle LoadSceneAsync(
             this VFSSceneReference reference,
             LoadSceneMode mode = LoadSceneMode.Single,

@@ -106,12 +106,16 @@ public static class ValidV2Usage
         await VirtualFileSystem.PreloadResidentShadersAsync(warmUpVariants: true);
 
         bool ready = VirtualFileSystem.IsLocallyReady("UI/Main");
+        bool prefixReady = VirtualFileSystem.IsLocallyReadyByPrefix("UI", recursive: true);
         bool refReady = prefabRef.Contains() && prefabRef.IsLocallyReady() && compRef.Contains() && sceneRef.Contains() && rawRef.Contains();
         var paths = VirtualFileSystem.GetAssetPaths("UI", recursive: true);
 
+        using (AssetHandle syncByType = VirtualFileSystem.LoadAsset("UI/Main", typeof(GameObject))) { }
+        using (AssetHandle syncRefByType = VirtualFileSystem.LoadAsset((VFSAssetReference)prefabRef, typeof(GameObject))) { }
         using (AssetHandle<GameObject> syncPrefab = VirtualFileSystem.LoadAsset<GameObject>("UI/Main")) { GameObject go1 = syncPrefab.Asset; }
         using (AssetHandle<GameObject> syncRef = prefabRef.LoadAsset()) { }
         using (AssetHandle<Transform> compSync = compRef.LoadAsset()) { }
+        using (AssetHandle subSyncByType = VirtualFileSystem.LoadSubAsset("UI/Sheet", "Icon_0", typeof(Sprite))) { }
         using (AssetHandle<Sprite> subSync = VirtualFileSystem.LoadSubAsset<Sprite>("UI/Sheet", "Icon_0")) { }
         using (SubAssetsHandle<Sprite> allSubSync = VirtualFileSystem.LoadAllSubAssets<Sprite>("UI/Sheet"))
         {
@@ -127,8 +131,11 @@ public static class ValidV2Usage
             asyncPrefab.Cancel();
         }
 
+        using (AsyncAssetHandle asyncByType = VirtualFileSystem.LoadAssetAsync("UI/Main", typeof(GameObject))) { await asyncByType; }
+        using (AsyncAssetHandle asyncRefByType = VirtualFileSystem.LoadAssetAsync((VFSAssetReference)prefabRef, typeof(GameObject))) { await asyncRefByType; }
         using (AsyncAssetHandle<GameObject> asyncRef = prefabRef.LoadAssetAsync()) { await asyncRef.ToUniTask(); }
         using (AsyncAssetHandle<Transform> compAsync = compRef.LoadAssetAsync()) { await compAsync; }
+        using (AsyncAssetHandle subAsyncByType = VirtualFileSystem.LoadSubAssetAsync("UI/Sheet", "Icon_0", typeof(Sprite))) { await subAsyncByType; }
         using (AsyncAssetHandle<Sprite> subAsync = VirtualFileSystem.LoadSubAssetAsync<Sprite>("UI/Sheet", "Icon_0")) { await subAsync; }
         using (AsyncSubAssetsHandle<Sprite> allSubAsync = VirtualFileSystem.LoadAllSubAssetsAsync<Sprite>("UI/Sheet")) { await allSubAsync; }
         using (AsyncSubAssetsHandle<Sprite> allSubAsyncByRef = spriteRef.LoadAllSubAssetsAsync()) { await allSubAsyncByRef; }
@@ -166,6 +173,8 @@ public static class ValidV2Usage
         }
 
         SceneHandle sceneSync = sceneRef.LoadScene(LoadSceneMode.Additive);
+        SceneHandle sceneSyncParams = sceneRef.LoadScene(new LoadSceneParameters(LoadSceneMode.Additive, LocalPhysicsMode.None));
+        SceneHandle sceneSyncParamsStatic = VirtualFileSystem.LoadScene(sceneRef, new LoadSceneParameters(LoadSceneMode.Additive));
         Scene s1 = sceneSync.Scene;
 
         AsyncSceneHandle sceneAsync = sceneRef.LoadSceneAsync(mode: LoadSceneMode.Additive, allowSceneActivation: false);
@@ -207,7 +216,9 @@ public static class ValidV2Usage
 
     $rejectStatements = @(
         'await VirtualFileSystem.LoadAsset("UI/Main");',
+        'await VirtualFileSystem.LoadAsset("UI/Main", typeof(Sprite));',
         'await VirtualFileSystem.LoadAsset<GameObject>("UI/Main");',
+        'await VirtualFileSystem.LoadSubAsset("UI/Sheet", "Icon_0", typeof(Sprite));',
         'await VirtualFileSystem.LoadSubAsset<Sprite>("UI/Sheet", "Icon_0");',
         'await VirtualFileSystem.LoadAllSubAssets<Sprite>("UI/Sheet");',
         'await VirtualFileSystem.LoadRawFile("Data/Cfg");',

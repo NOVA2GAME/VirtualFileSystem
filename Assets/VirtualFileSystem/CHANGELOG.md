@@ -5,6 +5,14 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2027-01-01
+
+### Added
+- **运行时 `System.Type` 非泛型加载重载**：`VirtualFileSystem` 新增 `LoadAsset(string, Type)` / `LoadAssetAsync(string, Type)`、`LoadAsset(VFSAssetReference, Type)` / `LoadAssetAsync(VFSAssetReference, Type)` 与 `LoadSubAsset(string, string, Type)` / `LoadSubAssetAsync(string, string, Type)`，满足配置表或反射动态传入目标类型的加载场景（`null` 默认按 `UnityEngine.Object` 加载，非 `UnityEngine.Object` 类型统一静默返回 `Failed` 句柄）。
+- **目录前缀级本地就绪查询**：`VirtualFileSystem` 新增 `IsLocallyReadyByPrefix(string vfsFolderPrefix, bool recursive = true)`，按包名去重校验指定虚拟目录/磁盘前缀下全部资产及依赖包是否已在本地就绪（未匹配到任何资产时返回 `false` 防拼写误判）。
+- **场景弱引用 `LoadSceneParameters` 同步重载**：补齐 `VirtualFileSystem.LoadScene(VFSSceneReference, LoadSceneParameters)` 与 `sceneRef.LoadScene(LoadSceneParameters)` 扩展方法。
+- **业务层 API 速查手册与回归覆盖**：新增标准 UPM 文档 `Assets/VirtualFileSystem/Documentation~/API_Reference.md`（按 11 组场景速查全部公开 API 与句柄能力，并在 `README.md` 提供直达入口）；新增 PlayMode 回归用例 `TypeOverloads_PrefixReadiness_AndSceneParametersRef_WorkOnRealBundleBackend` 并扩充 `Tools/Test-VFSSource.ps1` Editor + Player 双端 12/12 API 契约校验。
+
 ## [1.5.0] - 2027-01-01
 
 ### Added

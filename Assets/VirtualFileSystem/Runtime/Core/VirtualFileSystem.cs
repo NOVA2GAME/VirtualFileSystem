@@ -282,6 +282,33 @@ namespace Nova.VFS
             activeBackend.TryResolveAssetByGuid(reference.Guid, rawFile: false, out VFSAssetInfo info) &&
             activeBackend.IsLocallyReady(info);
 
+        /// <summary>
+        /// 检查指定虚拟目录/磁盘前缀下的全部资产及其依赖包是否均已在本地就绪。
+        /// 未初始化或前缀下未匹配到任何资产时返回 false（避免拼写错误被误判为就绪）。
+        /// </summary>
+        public static bool IsLocallyReadyByPrefix(string vfsFolderPrefix, bool recursive = true)
+        {
+            if (activeBackend?.Manifest == null)
+                return false;
+
+            List<VFSAssetInfo> matched = activeBackend.Manifest.GetAssetsByPrefix(vfsFolderPrefix, recursive);
+            if (matched.Count == 0)
+                return false;
+
+            var checkedPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < matched.Count; i++)
+            {
+                VFSAssetInfo info = matched[i];
+                if (!string.IsNullOrEmpty(info.PackageName) && !checkedPackages.Add(info.PackageName))
+                    continue;
+
+                if (!activeBackend.IsLocallyReady(info))
+                    return false;
+            }
+
+            return true;
+        }
+
         public static IReadOnlyList<string> GetAssetPaths(string vfsFolderPrefix, bool recursive = true)
         {
             if (activeBackend?.Manifest == null)
@@ -293,12 +320,17 @@ namespace Nova.VFS
         // 普通资源与子资产加载（路径 + VFSAssetReference 重载，均实现 IDisposable）
         // =====================================================================
 
-        public static AssetHandle LoadAsset(string vfsPath)
+        public static AssetHandle LoadAsset(string vfsPath) =>
+            LoadAsset(vfsPath, typeof(UnityEngine.Object));
+
+        public static AssetHandle LoadAsset(string vfsPath, Type assetType)
         {
             ThrowIfSyncLoadUnsupported();
+            if (!TryNormalizeAssetType(assetType, out Type resolvedType, out string typeError))
+                return FailedAssetSync(typeError);
             if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
                 return FailedAssetSync(error);
-            return Backend.LoadAssetSync(info, typeof(UnityEngine.Object));
+            return Backend.LoadAssetSync(info, resolvedType);
         }
 
         public static AssetHandle<T> LoadAsset<T>(string vfsPath) where T : UnityEngine.Object
@@ -317,19 +349,29 @@ namespace Nova.VFS
             return Backend.LoadAssetSync<T>(info, reference.SubAssetName);
         }
 
-        public static AssetHandle LoadAsset(VFSAssetReference reference)
+        public static AssetHandle LoadAsset(VFSAssetReference reference) =>
+            LoadAsset(reference, typeof(UnityEngine.Object));
+
+        public static AssetHandle LoadAsset(VFSAssetReference reference, Type assetType)
         {
             ThrowIfSyncLoadUnsupported();
+            if (!TryNormalizeAssetType(assetType, out Type resolvedType, out string typeError))
+                return FailedAssetSync(typeError);
             if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
                 return FailedAssetSync(error);
-            return Backend.LoadAssetSync(info, typeof(UnityEngine.Object), reference.SubAssetName);
+            return Backend.LoadAssetSync(info, resolvedType, reference.SubAssetName);
         }
 
-        public static AsyncAssetHandle LoadAssetAsync(string vfsPath)
+        public static AsyncAssetHandle LoadAssetAsync(string vfsPath) =>
+            LoadAssetAsync(vfsPath, typeof(UnityEngine.Object));
+
+        public static AsyncAssetHandle LoadAssetAsync(string vfsPath, Type assetType)
         {
+            if (!TryNormalizeAssetType(assetType, out Type resolvedType, out string typeError))
+                return FailedAssetAsync(typeError);
             if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
                 return FailedAssetAsync(error);
-            return Backend.LoadAssetAsync(info, typeof(UnityEngine.Object));
+            return Backend.LoadAssetAsync(info, resolvedType);
         }
 
         public static AsyncAssetHandle<T> LoadAssetAsync<T>(string vfsPath) where T : UnityEngine.Object
@@ -346,11 +388,28 @@ namespace Nova.VFS
             return Backend.LoadAssetAsync<T>(info, reference.SubAssetName);
         }
 
-        public static AsyncAssetHandle LoadAssetAsync(VFSAssetReference reference)
+        public static AsyncAssetHandle LoadAssetAsync(VFSAssetReference reference) =>
+            LoadAssetAsync(reference, typeof(UnityEngine.Object));
+
+        public static AsyncAssetHandle LoadAssetAsync(VFSAssetReference reference, Type assetType)
         {
+            if (!TryNormalizeAssetType(assetType, out Type resolvedType, out string typeError))
+                return FailedAssetAsync(typeError);
             if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
                 return FailedAssetAsync(error);
-            return Backend.LoadAssetAsync(info, typeof(UnityEngine.Object), reference.SubAssetName);
+            return Backend.LoadAssetAsync(info, resolvedType, reference.SubAssetName);
+        }
+
+        public static AssetHandle LoadSubAsset(string vfsPath, string subAssetName, Type assetType = null)
+        {
+            ThrowIfSyncLoadUnsupported();
+            if (!TryNormalizeAssetType(assetType, out Type resolvedType, out string typeError))
+                return FailedAssetSync(typeError);
+            if (string.IsNullOrWhiteSpace(subAssetName))
+                return FailedAssetSync("子资产名称不能为空。");
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetSync(error);
+            return Backend.LoadAssetSync(info, resolvedType, subAssetName.Trim());
         }
 
         public static AssetHandle<T> LoadSubAsset<T>(string vfsPath, string subAssetName) where T : UnityEngine.Object
@@ -361,6 +420,17 @@ namespace Nova.VFS
             if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
                 return FailedAssetSync<T>(error);
             return Backend.LoadAssetSync<T>(info, subAssetName.Trim());
+        }
+
+        public static AsyncAssetHandle LoadSubAssetAsync(string vfsPath, string subAssetName, Type assetType = null)
+        {
+            if (!TryNormalizeAssetType(assetType, out Type resolvedType, out string typeError))
+                return FailedAssetAsync(typeError);
+            if (string.IsNullOrWhiteSpace(subAssetName))
+                return FailedAssetAsync("子资产名称不能为空。");
+            if (!TryResolveByPath(vfsPath, out VFSAssetInfo info, out string error))
+                return FailedAssetAsync(error);
+            return Backend.LoadAssetAsync(info, resolvedType, subAssetName.Trim());
         }
 
         public static AsyncAssetHandle<T> LoadSubAssetAsync<T>(string vfsPath, string subAssetName) where T : UnityEngine.Object
@@ -625,12 +695,15 @@ namespace Nova.VFS
             return Backend.LoadSceneSync(info, parameters);
         }
 
-        public static SceneHandle LoadScene(VFSSceneReference reference, LoadSceneMode mode = LoadSceneMode.Single)
+        public static SceneHandle LoadScene(VFSSceneReference reference, LoadSceneMode mode = LoadSceneMode.Single) =>
+            LoadScene(reference, new LoadSceneParameters(mode));
+
+        public static SceneHandle LoadScene(VFSSceneReference reference, LoadSceneParameters parameters)
         {
             ThrowIfSyncLoadUnsupported();
             if (!TryResolveByRef(reference, out VFSAssetInfo info, out string error))
                 return FailedSceneSync(error);
-            return Backend.LoadSceneSync(info, new LoadSceneParameters(mode));
+            return Backend.LoadSceneSync(info, parameters);
         }
 
         /// <summary>
@@ -1140,6 +1213,27 @@ namespace Nova.VFS
                 releaser = instance.AddComponent<VFSInstanceReleaser>();
             releaser.Initialize(guid, state, generation);
             VFSDiagnosticsTracker.UpgradeHandleToInstance(state, generation, instance, VFSHandleOperationKind.Instantiate, guid);
+        }
+
+        private static bool TryNormalizeAssetType(Type assetType, out Type resolvedType, out string error)
+        {
+            if (assetType == null)
+            {
+                resolvedType = typeof(UnityEngine.Object);
+                error = null;
+                return true;
+            }
+
+            if (!typeof(UnityEngine.Object).IsAssignableFrom(assetType))
+            {
+                resolvedType = null;
+                error = $"资产目标类型必须继承自 UnityEngine.Object（当前传入: {assetType.FullName}）。";
+                return false;
+            }
+
+            resolvedType = assetType;
+            error = null;
+            return true;
         }
 
         private static bool TryResolveByPath(string vfsPath, out VFSAssetInfo info, out string error) =>
